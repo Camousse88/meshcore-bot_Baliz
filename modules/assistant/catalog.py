@@ -148,6 +148,29 @@ def grounded_place(location: str, question: str) -> bool:
                                for i in range(len(source) - len(place) + 1))
 
 
+def _location_from_short_forecast(question: str) -> str:
+    """Recover a literal place omitted from a short forecast plan."""
+    match = re.fullmatch(
+        r"(?:quelle\s+)?(?:m[ée]t[ée]o|weather)[\s:]+(.+)",
+        question.strip(" \t?!."),
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return ""
+
+    place = re.sub(
+        r"\b(?:demain|tomorrow|aujourd['’]hui|today|ce matin|cet apr[eè]s-midi|ce soir|tonight|"
+        r"s['’]il te pla[iî]t|please)\b",
+        "", match[1], flags=re.IGNORECASE,
+    ).strip(" ,")
+    place = re.sub(r"^(?:[aà]|de|en|pour|in|for)(?:\s+|$)", "", place, flags=re.IGNORECASE)
+    if normalize(place) in {"", "ici", "chez moi", "here", "ce week-end", "cette semaine"}:
+        return ""
+    if len(place) > 100 or not re.fullmatch(r"[\w .,'’\-]+", place):
+        return ""
+    return " ".join(place.split())
+
+
 def parse_plan(text, question, enabled):
     value = json.loads(text)
     if not isinstance(value, dict) or set(value) != {'route', 'operation', 'args'}:
@@ -163,11 +186,13 @@ def parse_plan(text, question, enabled):
         location = args['location']
         if not isinstance(location, str) or len(location) > 100 or any(c in location for c in '\n\r;|'):
             raise ValueError('Invalid place')
+        location = location.strip() or _location_from_short_forecast(question)
         if location and not grounded_place(location, question):
             raise ValueError('Invented place')
         expected_period = 'tomorrow' if re.search(r'\b(demain|tomorrow)\b', normalize(question)) else 'today'
         if args['period'] != expected_period:
             raise ValueError('Wrong forecast date')
+        args = {**args, 'location': location}
     elif route == 'info':
         from .provenance import argument_schema
         validate_arguments(args, argument_schema())
