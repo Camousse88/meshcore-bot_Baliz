@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from modules.commands.alternatives.wx_international import GlobalWxCommand
+from modules.models import MeshMessage
 
 MODULE = "modules.commands.alternatives.wx_international"
 
@@ -124,6 +125,25 @@ def test_a_named_place_comes_out_of_the_budget():
     cmd = _gwx("US", "WA", always=True)
     _reply(cmd, "Seattle", SEATTLE)
     assert cmd._get_open_meteo_weather_with_conditions.call_args.kwargs["location_prefix_len"] == len("Seattle, WA: ")
+
+
+@pytest.mark.parametrize(("query", "label"), [
+    ("Plougasnou", "Plougasnou"),
+    ("plougasnou, France", "Plougasnou"),
+    ("primel tregastel", "Primel-Trégastel"),
+    ("48.6959132,-3.7922304", "Primel-Trégastel"),
+])
+def test_weather_prefers_the_requested_place_when_the_geocoder_confirms_it(query, label):
+    cmd = _gwx("FR")
+    lat, lon = 48.6959132, -3.7922304
+    address = {"village": "Primel-Trégastel", "municipality": "Morlaix", "country_code": "fr"}
+    reverse = SimpleNamespace(raw={
+        "display_name": "Feunteunigou, Primel-Trégastel, Plougasnou, Morlaix, Finistère, France",
+    })
+    cmd.geocode_location = Mock(return_value=(lat, lon, address, reverse))
+    reply = cmd._get_weather_for_location_sync(query, message=MeshMessage(query, capture_sink=[]))
+    assert reply == f"{label}, FR: Clear 20°C"
+    assert cmd._get_open_meteo_weather_with_conditions.call_args.args == (lat, lon)
 
 
 def test_a_bare_request_names_the_default_city():
