@@ -2,7 +2,9 @@
     const byId = (id) => document.getElementById(id);
     const panel = byId('batch-panel');
     const api = panel.dataset.api;
+    const maxTargets = Number(panel.dataset.maxTargets);
     const form = byId('batch-form');
+    const commands = byId('batch-commands');
     const pilot = byId('batch-pilot');
     const search = byId('batch-search');
     const targetList = byId('batch-targets');
@@ -16,7 +18,7 @@
     let running = false;
     let action = null;
     let historyHasActive = false;
-    let countdowns = [];
+    let countdown = null;
 
     const labels = {
         checking_access: 'Checking access',
@@ -26,7 +28,7 @@
         sending: 'Sending',
         waiting_cli: 'Waiting for CLI reply',
         checking: 'Checking readback',
-        accepted: 'Reply received · no readback',
+        accepted: 'Reply received',
         verified: 'Verified',
         rejected: 'Rejected by repeater',
         not_sent: 'Not sent',
@@ -36,44 +38,84 @@
         check_rejected: 'Readback rejected',
         check_no_reply: 'No readback reply',
     };
+    const success = new Set(['accepted', 'verified']);
+    const working = new Set(['checking_access', 'access_confirmed', 'sending', 'waiting_cli', 'checking']);
 
     function showError(message) {
         error.textContent = message;
         error.classList.toggle('d-none', !message);
     }
 
-    function selected() {
-        return [...(targetList?.querySelectorAll('input:checked') || [])];
-    }
+    const selected = () => [...(targetList?.querySelectorAll('input:checked') || [])];
+    const targetRows = () => [...(targetList?.children || [])];
 
     function updateStart() {
-        start.disabled = posting || running || historyHasActive || !selected().length;
+        const size = selected().length;
+        const count = commands.value.split('\n').filter((line) => line.trim()).length;
+        const label = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+        start.disabled = posting || running || historyHasActive || !size || size > maxTargets || !count;
+        next.disabled = posting || running || historyHasActive;
         start.textContent = pilot?.value ? 'Run pilot' : 'Run batch';
+        byId('batch-scope').textContent = label(count, 'command') + ' · ' + label(size, 'repeater');
+    }
+
+    function updateFilters() {
+        if (!targetList) return;
+        const query = search.value.trim().toLowerCase();
+        const hours = Number(byId('batch-recency').value);
+        const cutoff = Date.now() / 1000 - hours * 3600;
+        const selectedOnly = byId('batch-selected-only').checked;
+        let visible = 0;
+        for (const row of targetRows()) {
+            const heard = Number(row.dataset.lastHeard);
+            const input = row.querySelector('input');
+            const match = (!selectedOnly || input.checked)
+                && (!hours || (heard > 0 && heard >= cutoff))
+                && row.textContent.toLowerCase().includes(query);
+            row.classList.toggle('d-none', !match);
+            if (match) visible += 1;
+        }
+        byId('batch-no-match').classList.toggle('d-none', visible > 0);
+        byId('batch-select-visible').disabled = !visible || selectedOnly;
+        byId('batch-clear').disabled = !selected().length;
     }
 
     function updatePilot() {
         const previous = pilot.value;
-        const selectedTargets = selected();
-        pilot.replaceChildren(new Option('No pilot — run the batch directly', ''));
-        for (const input of selectedTargets) {
+        const selection = selected();
+        pilot.replaceChildren(new Option('No pilot', ''));
+        for (const input of selection) {
             pilot.add(new Option(input.parentElement.textContent.trim(), input.value));
         }
-        pilot.value = selectedTargets.some((input) => input.value === previous) ? previous : '';
-        byId('batch-count').textContent = selectedTargets.length + ' selected';
+        pilot.value = selection.some((input) => input.value === previous) ? previous : '';
+        byId('batch-count').textContent = selection.length + ' selected';
+        updateFilters();
         updateStart();
     }
 
     targetList?.addEventListener('change', updatePilot);
     pilot?.addEventListener('change', updateStart);
-    search?.addEventListener('input', () => {
-        const query = search.value.trim().toLowerCase();
-        let matches = 0;
-        for (const label of targetList.children) {
-            const match = label.textContent.toLowerCase().includes(query);
-            label.classList.toggle('d-none', !match);
-            if (match) matches += 1;
+    search?.addEventListener('input', updateFilters);
+    byId('batch-recency')?.addEventListener('change', updateFilters);
+    byId('batch-selected-only')?.addEventListener('change', updateFilters);
+    commands.addEventListener('input', updateStart);
+
+    byId('batch-select-visible')?.addEventListener('click', () => {
+        const extra = targetRows().filter((row) => !row.classList.contains('d-none'))
+            .map((row) => row.querySelector('input')).filter((input) => !input.checked);
+        if (selected().length + extra.length > maxTargets) {
+            showError('Filter the list to select at most ' + maxTargets + ' repeaters.');
+            return;
         }
-        byId('batch-no-match').classList.toggle('d-none', matches > 0);
+        for (const input of extra) input.checked = true;
+        showError('');
+        updatePilot();
+    });
+    byId('batch-clear')?.addEventListener('click', () => {
+        for (const input of selected()) input.checked = false;
+        byId('batch-selected-only').checked = false;
+        showError('');
+        updatePilot();
     });
 
     byId('batch-check-add').addEventListener('click', () => {
@@ -114,15 +156,14 @@
         return active?.id;
     }
 
-    function updateCountdowns() {
-        const now = performance.now();
-        for (const { element, deadline, attempt, attempts, seconds } of countdowns) {
-            const left = Math.max(0, Math.ceil((deadline - now) / 1000));
-            element.textContent = `Attempt ${attempt}/${attempts} · ${left} s left of ${Math.ceil(seconds)} s`;
-        }
+    function updateCountdown() {
+        if (!countdown) return;
+        const { element, deadline, attempt, attempts, seconds } = countdown;
+        const left = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+        element.textContent = `Attempt ${attempt}/${attempts} · ${left} s left of ${Math.ceil(seconds)} s`;
     }
 
-    setInterval(updateCountdowns, 250);
+    setInterval(updateCountdown, 250);
 
     function displaySkipped(entries) {
         const rows = byId('batch-skipped-rows');
@@ -132,74 +173,181 @@
             row.insertCell().textContent = entry.target;
             row.insertCell().textContent = entry.line ? `Command ${entry.line}` : 'Admin access';
             const reason = row.insertCell();
-            reason.textContent = [labels[entry.status] || entry.status, entry.reason].filter(Boolean).join(' · ');
+            reason.textContent = entry.reason || labels[entry.status] || entry.status;
             reason.className = 'text-break';
         }
         byId('batch-skipped-empty').classList.toggle('d-none', entries.length > 0);
         byId('batch-skipped-table').classList.toggle('d-none', entries.length === 0);
     }
 
+    function groupRepeaters(job) {
+        const groups = new Map(job.repeaters.map(({ key, name }) => [key, { key, name, rows: new Map() }]));
+        for (const row of job.result.rows || []) {
+            const group = groups.get(row.target_key);
+            if (!group) continue;
+            group.rows.set(row.line, row);
+            group.last = row;
+        }
+        for (const entry of job.result.skipped || []) {
+            const group = groups.get(entry.target_key) || { key: entry.target_key, name: entry.target, rows: new Map() };
+            group.skipped = entry;
+            groups.set(group.key, group);
+        }
+        for (const group of groups.values()) {
+            const last = group.last;
+            if (group.skipped) group.state = 'skipped';
+            else if (last?.line === job.step_count && success.has(last.status)) group.state = 'done';
+            else if (!last) group.state = running || job.result.state === 'paused' ? 'queued' : 'unprocessed';
+            else if (working.has(last.status) || success.has(last.status)) group.state = running ? 'working' : 'incomplete';
+            else group.state = 'failed';
+        }
+        return [...groups.values()];
+    }
+
+    function textNode(tag, text, css) {
+        const element = document.createElement(tag);
+        element.textContent = text;
+        if (css) element.className = css;
+        return element;
+    }
+
+    function displayRepeaters(groups) {
+        const list = byId('batch-rows');
+        const expanded = new Set([...list.querySelectorAll('details[open]')].map((row) => row.dataset.key));
+        const focused = list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+        let restoreFocus;
+        const groupLabels = {
+            skipped: ['Skipped', 'text-warning-emphasis'],
+            done: ['Completed', 'text-success'],
+            queued: ['Pending', 'text-muted'],
+            unprocessed: ['Not run', 'text-muted'],
+            working: ['In progress', 'text-primary'],
+            incomplete: ['Incomplete', 'text-warning-emphasis'],
+            failed: ['Failed', 'text-danger'],
+        };
+        const nodes = groups.map((group) => {
+            const detail = document.createElement('details');
+            detail.className = 'list-group-item py-2';
+            detail.dataset.key = group.key;
+            detail.open = expanded.has(group.key);
+            const summary = textNode('summary', '', 'text-break');
+            summary.dataset.key = group.key;
+            const [label, color] = groupLabels[group.state];
+            summary.append(textNode('span', group.name, 'fw-semibold'));
+            summary.append(textNode('span', label, 'ms-2 small fw-semibold ' + color));
+            const failure = group.skipped || (group.state === 'failed' ? group.last : null);
+            if (failure) {
+                const step = failure.line ? 'Command ' + failure.line : 'Admin access';
+                summary.append(textNode('span', step + ' · ' + (labels[failure.status] || failure.status), 'ms-2 small text-muted'));
+            } else if (group.state === 'done') {
+                const verified = [...group.rows.values()].filter((row) => row.status === 'verified').length;
+                if (verified) summary.append(textNode('span', verified + ' verified', 'ms-2 small text-muted'));
+            }
+            detail.append(summary);
+            if (focused === group.key) restoreFocus = summary;
+
+            const steps = document.createElement('div');
+            steps.className = 'mt-2 ps-3';
+            if (!group.rows.size) {
+                const note = group.skipped?.reason || 'No command results yet.';
+                steps.append(textNode('p', note, 'text-muted small mb-1'));
+            }
+            for (const entry of group.rows.values()) {
+                const section = document.createElement('div');
+                section.className = 'border-top py-2';
+                const line = entry.line ? entry.line + '. ' + (entry.command || '') : 'Admin access';
+                section.append(textNode('span', line, 'font-monospace small text-break'));
+                section.append(textNode('span', labels[entry.status] || entry.status, 'ms-2 small text-muted'));
+                const message = [
+                    entry.reply, entry.readback && ('> ' + entry.readback),
+                    entry.expected && ('Expected: ' + entry.expected), entry.check_reply,
+                ].filter(Boolean).join('\n');
+                if (message) {
+                    const reply = textNode('pre', message, 'small mt-1 mb-0');
+                    reply.style.whiteSpace = 'pre-wrap';
+                    section.append(reply);
+                }
+                steps.append(section);
+            }
+            detail.append(steps);
+            return detail;
+        });
+        list.replaceChildren(...nodes);
+        restoreFocus?.focus({ preventScroll: true });
+    }
+
     function display(job) {
-        const result = job.result;
         running = ['pending', 'processing'].includes(job.status);
         const phase = job.phase === 'pilot' ? 'Pilot' : 'Batch';
-        const statuses = {
+        const states = {
             pending: 'Queued',
             processing: 'Running',
-            interrupted: 'Interrupted · verify repeater state before starting another run',
+            interrupted: 'Interrupted',
             failed: 'Failed',
-            pilot_passed: 'Pilot complete · review the replies before running the remaining repeaters',
-            paused: 'Paused at the first unconfirmed command or repeater',
+            pilot_passed: 'Pilot complete',
+            paused: 'Paused',
             finished: 'Finished',
             finished_with_skips: 'Finished with skipped repeaters',
         };
-        const state = job.status === 'completed' ? result.state : job.status;
-        const subject = job.phase === 'pilot' ? job.targets[0] : job.targets.length + ' repeaters';
-        byId('batch-status').textContent = `${phase} #${job.id} · ${subject} · ${statuses[state] || state}`;
+        const state = job.status === 'completed' ? job.result.state : job.status;
+        byId('batch-status').textContent = `${phase} #${job.id} · ${states[state] || state}`;
         if (job.error) showError(job.error);
         action = job.continuation;
-        next.classList.toggle('d-none', !action);
-        next.textContent = action === 'skip' ? 'Skip this repeater and continue' : 'Run remaining repeaters';
-        next.disabled = posting;
+        const skipped = job.result.skipped || [];
+        const actions = {
+            skip: 'Skip this repeater and continue',
+            run: 'Run remaining repeaters',
+            retry: 'Retry failed repeaters (' + skipped.length + ')',
+        };
+        byId('batch-actions').classList.toggle('d-none', !action);
+        next.textContent = actions[action] || '';
+        const note = byId('batch-action-note');
+        note.classList.toggle('d-none', action !== 'retry');
+        note.textContent = action === 'retry' ? 'Runs the original commands again on these repeaters.' : '';
 
-        const rows = new Map();
-        for (const entry of result.rows || []) {
-            rows.set(entry.target_key + ':' + entry.line, entry);
-        }
-        const nodes = [];
-        countdowns = [];
-        for (const entry of rows.values()) {
-            const row = document.createElement('tr');
-            const fields = [
-                entry.target, entry.line ? entry.line + '. ' + entry.command : 'Admin access',
-                labels[entry.status] || entry.status,
-                [entry.reply, entry.readback && ('> ' + entry.readback), entry.expected && ('Expected: ' + entry.expected), entry.check_reply].filter(Boolean).join('\n'),
-            ];
-            for (const [index, value] of fields.entries()) {
-                const cell = row.insertCell();
-                cell.textContent = value || '—';
-                if (index === 1 || index === 3) cell.className = 'font-monospace text-break';
-                if (index === 3) cell.style.whiteSpace = 'pre-wrap';
-                if (index === 2 && entry.status === 'verified') cell.className = 'text-success fw-semibold';
+        const groups = groupRepeaters(job);
+        const completed = groups.filter(({ state }) => state === 'done').length;
+        const processed = groups.filter(({ state }) => ['done', 'skipped', 'failed'].includes(state)).length;
+        const active = groups.find(({ state }) => state === 'working');
+        byId('batch-summary').classList.remove('d-none');
+        byId('batch-processed').textContent = processed + ' / ' + groups.length + ' processed';
+        byId('batch-completed').textContent = completed + ' completed';
+        const failed = groups.filter(({ state }) => state === 'failed').length;
+        const failedLabel = byId('batch-failed');
+        failedLabel.classList.toggle('d-none', !failed);
+        failedLabel.textContent = failed + ' failed';
+        const link = byId('batch-skipped-link');
+        link.classList.toggle('d-none', !skipped.length);
+        link.textContent = skipped.length + ' skipped';
+        const pct = groups.length ? Math.round(processed / groups.length * 100) : 0;
+        const bar = byId('batch-progress-bar');
+        bar.style.width = pct + '%';
+        bar.setAttribute('aria-valuenow', pct);
+        const activeLine = byId('batch-active');
+        activeLine.classList.toggle('d-none', !active);
+        activeLine.replaceChildren();
+        countdown = null;
+        if (active) {
+            const last = active.last;
+            const step = last.line ? 'Command ' + last.line + ' / ' + job.step_count : 'Admin access';
+            activeLine.append(textNode('strong', active.name + ' · ' + step));
+            activeLine.append(textNode('span', ' · ' + (labels[last.status] || last.status)));
+            if (Number.isFinite(last.wait_until) && Number.isFinite(job.server_time)) {
+                const element = textNode('span', '', 'ms-2 text-muted text-nowrap');
+                activeLine.append(element);
+                countdown = {
+                    element,
+                    deadline: performance.now() + (last.wait_until - job.server_time) * 1000,
+                    attempt: last.attempt, attempts: last.attempts, seconds: last.wait_seconds,
+                };
             }
-            if (running && Number.isFinite(entry.wait_until) && Number.isFinite(job.server_time)) {
-                const countdown = document.createElement('span');
-                countdown.className = 'd-block small text-muted text-nowrap';
-                row.cells[2].append(countdown);
-                countdowns.push({
-                    element: countdown,
-                    deadline: performance.now() + (entry.wait_until - job.server_time) * 1000,
-                    attempt: entry.attempt,
-                    attempts: entry.attempts,
-                    seconds: entry.wait_seconds,
-                });
-            }
-            nodes.push(row);
         }
-        byId('batch-rows').replaceChildren(...nodes);
-        byId('batch-log').classList.toggle('d-none', !nodes.length);
-        displaySkipped(result.skipped || []);
-        updateCountdowns();
+
+        byId('batch-log').classList.toggle('d-none', !groups.length);
+        byId('batch-skipped').classList.remove('d-none');
+        displayRepeaters(groups);
+        displaySkipped(skipped);
+        updateCountdown();
         updateStart();
     }
 
@@ -221,22 +369,27 @@
         current = id ? Number(id) : null;
         running = Boolean(current);
         action = null;
-        countdowns = [];
-        byId('batch-log').classList.add('d-none');
-        displaySkipped([]);
-        next.classList.add('d-none');
+        countdown = null;
+        for (const id of ['batch-summary', 'batch-log', 'batch-skipped', 'batch-actions']) {
+            byId(id).classList.add('d-none');
+        }
+        byId('batch-rows').replaceChildren();
         showError('');
         updateStart();
         if (current) {
+            byId('batch-setup').open = false;
             history.value = current;
+            byId('batch-status').textContent = 'Loading run…';
             poll(current);
+        } else {
+            byId('batch-status').textContent = 'Select a recent run or start a new one.';
+            byId('batch-setup').open = true;
         }
     }
 
     async function submit(url, data) {
         if (posting) return;
         posting = true;
-        next.disabled = true;
         updateStart();
         showError('');
         try {
@@ -247,10 +400,14 @@
             showError(err.message);
         } finally {
             posting = false;
-            next.disabled = false;
             updateStart();
         }
     }
+
+    form.addEventListener('invalid', (event) => {
+        const section = event.target.closest('details');
+        if (section) section.open = true;
+    }, true);
 
     form.addEventListener('submit', (event) => {
         event.preventDefault();
@@ -262,7 +419,7 @@
         submit(api, {
             targets: selected().map((input) => input.value),
             pilot: pilot?.value || null,
-            commands: byId('batch-commands').value,
+            commands: commands.value,
             cli_attempts: Number(byId('batch-cli-attempts').value),
             skip_on_error: byId('batch-skip-on-error').checked,
             checks,
@@ -272,9 +429,8 @@
     next.addEventListener('click', () => {
         if (current && action) submit(api + '/' + current + '/continue', { action });
     });
-    history.addEventListener('change', () => {
-        if (history.value) open(history.value);
-    });
+    history.addEventListener('change', () => open(history.value));
+    updateFilters();
     updateStart();
     refreshHistory().then((active) => {
         if (active && !current) open(active);

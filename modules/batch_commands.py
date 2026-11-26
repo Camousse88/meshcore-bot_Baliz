@@ -9,6 +9,7 @@ from typing import Any
 from meshcore import EventType
 from meshcore.packets import TxtType
 
+from .clock_observations import parse_timestamp
 from .clock_reply import ClockReplyWatch
 from .models import DM_BODY_LIMIT
 
@@ -27,13 +28,16 @@ CLI_MAX_WAIT = 120
 COMPANION_TIMEOUT = 15
 
 
-def repeater_targets(conn) -> list[dict[str, str]]:
+def repeater_targets(conn) -> list[dict[str, Any]]:
     rows = conn.execute(
-        """SELECT lower(public_key), name FROM complete_contact_tracking
+        """SELECT lower(public_key), name, last_heard FROM complete_contact_tracking
            WHERE lower(role) = 'repeater' AND length(public_key) = 64
            ORDER BY lower(name), public_key"""
     )
-    return [{'key': key, 'name': name or key[:12]} for key, name in rows if FULL_KEY.fullmatch(key)]
+    return [
+        {'key': key, 'name': name or key[:12], 'last_heard': parse_timestamp(last_heard, utc=True)}
+        for key, name, last_heard in rows if FULL_KEY.fullmatch(key)
+    ]
 
 
 def _cli_line(value: Any) -> str:
@@ -46,7 +50,7 @@ def _cli_line(value: Any) -> str:
     return value.strip()
 
 
-def make_plan(data: Any, options: list[dict[str, str]]) -> dict[str, Any]:
+def make_plan(data: Any, options: list[dict[str, Any]]) -> dict[str, Any]:
     """Validate the web input and freeze the targets and command order."""
     if not isinstance(data, dict):
         raise ValueError('Expected a batch plan.')
@@ -94,7 +98,7 @@ def make_plan(data: Any, options: list[dict[str, str]]) -> dict[str, Any]:
             raise ValueError('Use one readback per command.')
         steps[step - 1].update(readback=_cli_line(check.get('command')), expected=expected.strip())
     return {
-        'targets': [available[key] for key in selected], 'steps': steps,
+        'targets': [{'key': key, 'name': available[key]['name']} for key in selected], 'steps': steps,
         'phase': phase, 'cli_attempts': cli_attempts, 'skip_on_error': skip_on_error,
     }
 

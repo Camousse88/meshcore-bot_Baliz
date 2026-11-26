@@ -5,7 +5,7 @@ import time
 
 from flask import Blueprint, abort, jsonify, render_template, request, session
 
-from ..batch_commands import OPERATION, make_plan, repeater_targets, skipped_repeater
+from ..batch_commands import MAX_TARGETS, OPERATION, make_plan, repeater_targets, skipped_repeater
 
 API = '/api/admin/batch-commands'
 
@@ -52,7 +52,7 @@ def register_batch_commands(viewer):
     def page():
         with viewer.db_manager.connection() as conn:
             targets = repeater_targets(conn)
-        return render_template('batch_commands.html', targets=targets)
+        return render_template('batch_commands.html', targets=targets, max_targets=MAX_TARGETS)
 
     @blueprint.get(API)
     def list_jobs():
@@ -103,10 +103,14 @@ def register_batch_commands(viewer):
             elif (plan['phase'] == 'batch' and result.get('state') == 'paused'
                   and result['next_index'] < len(plan['targets'])):
                 continuation = 'skip'
+            elif result.get('state') == 'finished_with_skips' and result['skipped']:
+                continuation = 'retry'
         return jsonify(
             id=job_id, status=job_status, created_at=created, phase=plan['phase'], server_time=time.time(),
             result=result, error=error, continuation=continuation, next_job=child[0] if child else None,
             targets=[target['name'] for target in plan['targets']],
+            repeaters=plan['targets'][:1] if plan['phase'] == 'pilot' else plan['targets'],
+            step_count=len(plan['steps']),
         )
 
     @blueprint.post(API + '/<int:job_id>/continue')
@@ -129,15 +133,23 @@ def register_batch_commands(viewer):
                 return jsonify(id=existing[0]), 200
             plan, result = json.loads(row[3]), json.loads(row[4])
             if (action == 'run' and plan['phase'] == 'pilot' and result.get('state') == 'pilot_passed'):
-                first = 1
+                targets = plan['targets'][1:]
             elif action == 'skip' and plan['phase'] == 'batch' and result.get('state') == 'paused':
-                first = result['next_index']
+                targets = plan['targets'][result['next_index']:]
                 plan['skipped'] = [*result.get('skipped', []), skipped_repeater(result['rows'][-1])]
+            elif action == 'retry' and result.get('state') == 'finished_with_skips':
+                # Replay the original plan only for its skipped targets. They
+                # can come from earlier segments after explicit manual skips.
+                targets = [
+                    {'key': entry['target_key'], 'name': entry['target']}
+                    for entry in result.get('skipped', [])
+                ]
+                plan.pop('skipped', None)
             else:
                 return jsonify({'error': 'This batch cannot be continued.'}), 409
-            if first >= len(plan['targets']):
+            if not targets:
                 return jsonify({'error': 'There are no remaining repeaters.'}), 409
-            plan.update(phase='batch', targets=plan['targets'][first:], previous_job=job_id)
+            plan.update(phase='batch', targets=targets, previous_job=job_id)
             try:
                 new_id = _queue(conn, plan)
             except ValueError as exc:

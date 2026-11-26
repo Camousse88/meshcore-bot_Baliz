@@ -32,8 +32,8 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
     auth_client = auth_viewer.app.test_client()
     with auth_viewer.db_manager.connection() as conn:
         conn.executemany(
-            'INSERT INTO complete_contact_tracking (public_key, name, role) VALUES (?, ?, ?)',
-            [(key, f'Repeater {index}', 'repeater') for index, key in enumerate(KEYS, 1)],
+            'INSERT INTO complete_contact_tracking (public_key, name, role, last_heard) VALUES (?, ?, ?, ?)',
+            [(key, f'Repeater {index}', 'repeater', '2026-11-26 20:00:00') for index, key in enumerate(KEYS, 1)],
         )
         conn.commit()
     assert auth_client.get(PAGE).status_code == 302
@@ -45,6 +45,8 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
     assert b'<option value="3" selected>3</option>' in page.data
     assert b'id="batch-skip-on-error" class="form-check-input" checked' in page.data
     assert b'Skipped repeaters' in page.data
+    assert b'Last 24 hours' in page.data and b'Last 72 hours' in page.data
+    assert b'data-last-heard="1795723200.0"' in page.data
 
     contacts = {key: {'public_key': key, 'type': 2} for key in KEYS}
     dispatcher = EventDispatcher()
@@ -139,13 +141,29 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         await scheduler._process_radio_operations()
         auto_result = auth_client.get(f'{API}/{started.json["id"]}').json
         assert auto_result['result']['state'] == 'finished_with_skips'
-        assert auto_result['continuation'] is None
+        assert auto_result['continuation'] == 'retry'
+        assert auto_result['step_count'] == 1
+        assert [item['key'] for item in auto_result['repeaters']] == [KEYS[1], KEYS[2], KEYS[0]]
         assert [(entry['target_key'], entry['line'], entry['reason'])
                 for entry in auto_result['result']['skipped']] == [
             (KEYS[1], 1, 'ERR: refused'),
             (KEYS[2], 0, 'The repeater replied without administrator access.'),
         ]
         assert [call.args[0]['public_key'] for call in radio.commands.send_cmd.await_args_list] == [KEYS[1], KEYS[0]]
+
+        radio.commands.send_cmd.reset_mock()
+        radio.commands.send_login.reset_mock()
+        auto_id = started.json['id']
+        retry = auth_client.post(f'{API}/{auto_id}/continue', json={'action': 'retry'})
+        assert retry.status_code == 202
+        retry_id = retry.json['id']
+        assert auth_client.post(f'{API}/{auto_id}/continue', json={'action': 'retry'}).json['id'] == retry_id
+        queued_retry = auth_client.get(f'{API}/{retry_id}').json
+        assert queued_retry['targets'] == ['Repeater 2', 'Repeater 3']
+        assert not queued_retry['result']['skipped']
+        await scheduler._process_radio_operations()
+        assert [call.args[0] for call in radio.commands.send_login.await_args_list] == KEYS[1:]
+        assert [call.args[1] for call in radio.commands.send_cmd.await_args_list] == ['get flood.max']
     finally:
         await dispatcher.stop()
 
