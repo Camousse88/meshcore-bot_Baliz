@@ -1756,11 +1756,6 @@ graph_capture_enabled = true
 # Set to 1.0 to disable star bias
 star_bias_multiplier = 2.5
 
-# Symbols shown next to inferred repeater names to indicate confidence
-# in the path guess (high / medium / low).
-high_confidence_symbol = 🎯
-medium_confidence_symbol = 📍
-low_confidence_symbol = ❓
 [Joke_Command]
 # Enable or disable the joke command (true/false)
 enabled = true

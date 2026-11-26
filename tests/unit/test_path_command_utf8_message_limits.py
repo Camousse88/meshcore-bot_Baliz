@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for PathCommand UTF-8 byte truncation and multi-message splitting (PR #128)."""
 
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -35,34 +35,22 @@ class TestPathCommandTruncateToByteLength:
 
 
 @pytest.mark.unit
-class TestPathCommandFormatPathResponseByteCap:
-    """_format_path_response applies per-line UTF-8 byte cap (150)."""
-
-    @pytest.fixture
-    def path_cmd(self, mock_bot):
+class TestPathCommandFormatPathResponse:
+    def test_lists_names_in_path_order_and_keeps_unknown_positions(self, mock_bot):
         cmd = PathCommand(mock_bot)
-        cmd.translate = MockTranslate()
-        return cmd
-
-    def test_unknown_line_with_emoji_truncated_to_byte_budget(self, path_cmd):
-        """Line may be few characters but many bytes; must fit 150-byte line cap."""
-        node_ids = ["AB"]
-        repeater_info = {"AB": {"found": False}}
-        raw = path_cmd._format_path_response(node_ids, repeater_info)
-        assert len(raw.encode("utf-8")) <= 150
-        assert "AB" in raw
-
-
-class MockTranslate:
-    """Minimal translate: long unknown line to exercise 150-byte line cap."""
-
-    def __call__(self, key: str, **kwargs):
-        if key == "commands.path.node_unknown":
-            node_id = kwargs.get("node_id", "")
-            return f"unknown {node_id}" + "😀" * 50
-        if key == "commands.path.truncation":
-            return "..."
-        return key
+        cmd.translate = Mock(return_value="Inconnu")
+        names = {
+            "BB": {"found": True, "name": "Fr29_Morlaix-Centre"},
+            "AA": {"found": True, "graph_guess": True, "name": "Répéteur de Plestin-les-Grèves"},
+            "CC": {"found": True, "collision": True},
+        }
+        assert cmd._format_path_response(["AA", "CC", "BB", "AA", "DD"], names) == (
+            "1. Répéteur de Plestin-les-Grèves\n"
+            "2. Inconnu\n"
+            "3. Fr29_Morlaix-Centre\n"
+            "4. Répéteur de Plestin-les-Grèves\n"
+            "5. Inconnu"
+        )
 
 
 @pytest.mark.unit
@@ -72,27 +60,39 @@ class TestPathCommandSendPathResponseByteSplitting:
     @pytest.fixture
     def path_cmd(self, mock_bot):
         cmd = PathCommand(mock_bot)
-        cmd.translate = MockTranslateForSend()
+        cmd.translate = Mock(side_effect=lambda key, **kw: f"+{kw['count']} sauts")
         cmd.send_response = AsyncMock(return_value=True)
+        cmd.send_response_chunked = AsyncMock(return_value=True)
         return cmd
 
     @pytest.mark.asyncio
     async def test_splits_when_combined_lines_exceed_byte_budget(self, path_cmd):
-        """Two lines: 12 + newline + 13 = 26 UTF-8 bytes > budget 25 -> second send."""
-        path_cmd.get_max_message_length = lambda _msg: 25
+        path_cmd.get_max_message_length = lambda _msg: 23
         msg = MeshMessage(content="path", channel="general", is_dm=False)
-        response = "a" * 12 + "\n" + "b" * 13
-        with patch("modules.commands.path_command.asyncio.sleep", new_callable=AsyncMock):
-            await path_cmd._send_path_response(msg, response)
-        assert path_cmd.send_response.await_count >= 2
+        rows = ["1. Répéteur", "2. Répéteur"]
+        await path_cmd._send_path_response(msg, "\n".join(rows))
+        path_cmd.send_response.assert_not_awaited()
+        path_cmd.send_response_chunked.assert_awaited_once_with(
+            msg, rows, skip_user_rate_limit_first=False
+        )
+
+    @pytest.mark.asyncio
+    async def test_caps_pages_and_reports_remaining_hops(self, path_cmd):
+        path_cmd.get_max_message_length = lambda _msg: 19
+        msg = MeshMessage(content="path", channel="general", is_dm=False)
+        rows = [f"{hop}. Relais" for hop in range(1, 10)]
+        await path_cmd._send_path_response(msg, "\n".join(rows))
+        path_cmd.send_response_chunked.assert_awaited_once_with(
+            msg, ["1. Relais\n2. Relais", "3. Relais\n4. Relais", "5. Relais\n+4 sauts"],
+            skip_user_rate_limit_first=False,
+        )
 
     @pytest.mark.asyncio
     async def test_single_send_when_under_byte_budget(self, path_cmd):
         path_cmd.get_max_message_length = lambda _msg: 100
         msg = MeshMessage(content="path", channel="general", is_dm=False)
         response = "short"
-        with patch("modules.commands.path_command.asyncio.sleep", new_callable=AsyncMock):
-            await path_cmd._send_path_response(msg, response)
+        await path_cmd._send_path_response(msg, response)
         path_cmd.send_response.assert_awaited_once()
 
 
@@ -106,6 +106,7 @@ class TestPathCommandReplyPrefix:
         mock_bot.translator.translate = Mock(side_effect=lambda key, **kwargs: key)
         cmd = PathCommand(mock_bot)
         cmd.send_response = AsyncMock(return_value=True)
+        cmd.send_response_chunked = AsyncMock(return_value=True)
         return cmd
 
     @pytest.mark.asyncio
@@ -144,22 +145,9 @@ class TestPathCommandReplyPrefix:
     async def test_prefix_only_on_first_split_message(self, path_cmd, mock_bot):
         path_cmd.path_reply_prefix = "P:"
         path_cmd.get_max_message_length = lambda _msg: 25
-        path_cmd.translate = MockTranslateForSend()
         msg = MeshMessage(content="path", channel="general", is_dm=False)
         response = "a" * 12 + "\n" + "b" * 13
-        with patch("modules.commands.path_command.asyncio.sleep", new_callable=AsyncMock):
-            await path_cmd._send_path_response(msg, response)
-        assert path_cmd.send_response.await_count >= 2
-        first = path_cmd.send_response.call_args_list[0][0][1]
-        assert first.startswith("P:\n")
-        second = path_cmd.send_response.call_args_list[1][0][1]
-        assert not second.startswith("P:\n")
-
-
-class MockTranslateForSend:
-    def __call__(self, key: str, **kwargs):
-        if key == "commands.path.continuation_end":
-            return "\n>>"
-        if key == "commands.path.continuation_start":
-            return f"<< {kwargs.get('line', '')}"
-        return key
+        await path_cmd._send_path_response(msg, response)
+        path_cmd.send_response_chunked.assert_awaited_once_with(
+            msg, ["P:\n" + "a" * 12, "b" * 13], skip_user_rate_limit_first=False
+        )

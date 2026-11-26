@@ -4,7 +4,6 @@ Path Decode Command for the MeshCore Bot
 Decodes hex path data to show which repeaters were involved in message routing
 """
 
-import asyncio
 import re
 import time  # noqa: F401  importable from this module on dev
 from typing import Any, Callable, Optional
@@ -111,13 +110,6 @@ class PathCommand(BaseCommand):
         {"key": "path_names_min_confidence", "label": "Path names: min confidence", "type": "float",
          "min": 0, "max": 1, "default": 0.9,
          "help": "Confidence a colliding prefix needs before {path_names} shows its name. A prefix with one candidate always qualifies."},
-        # Confidence symbols
-        {"key": "high_confidence_symbol", "label": "High-confidence symbol", "type": "str",
-         "default": "🎯", "help": "Marker for high-confidence path results."},
-        {"key": "medium_confidence_symbol", "label": "Medium-confidence symbol", "type": "str",
-         "default": "📍", "help": "Marker for medium-confidence path results."},
-        {"key": "low_confidence_symbol", "label": "Low-confidence symbol", "type": "str",
-         "default": "❓", "help": "Marker for low-confidence path results."},
         # Graph-based validation
         {"key": "graph_based_validation", "label": "Graph validation", "type": "bool",
          "default": True, "help": "Use the mesh graph to validate candidate paths."},
@@ -300,9 +292,6 @@ class PathCommand(BaseCommand):
         self.star_bias_multiplier = max(1.0, self.star_bias_multiplier)  # Ensure at least 1.0
 
         # Get confidence indicator symbols from config
-        self.high_confidence_symbol = bot.config.get('Path_Command', 'high_confidence_symbol', fallback='🎯')
-        self.medium_confidence_symbol = bot.config.get('Path_Command', 'medium_confidence_symbol', fallback='📍')
-        self.low_confidence_symbol = bot.config.get('Path_Command', 'low_confidence_symbol', fallback='❓')
 
         # Check if "p" shortcut is enabled (on by default)
         self.enable_p_shortcut = bot.config.getboolean('Path_Command', 'enable_p_shortcut', fallback=True)
@@ -968,106 +957,54 @@ class PathCommand(BaseCommand):
         return total
 
     def _format_path_response(self, node_ids: list[str], repeater_info: dict[str, dict[str, Any]]) -> str:
-        """Format the path decode response
-
-        Maintains the order of repeaters as they appear in the path (first to last)
-        """
-        # Build response lines in path order (first to last as message traveled)
+        """List the repeaters in the order the packet traversed them."""
+        unknown = self.translate('commands.path.unknown_name')
         lines = []
-
-        # Process nodes in path order (first to last as message traveled)
-        for node_id in node_ids:
+        for hop, node_id in enumerate(node_ids, start=1):
             info = repeater_info.get(node_id, {})
-
-            if info.get('found', False):
-                if info.get('collision', False):
-                    # Multiple repeaters with same prefix
-                    matches = info.get('matches', 0)
-                    line = self.translate('commands.path.node_collision', node_id=node_id, matches=matches)
-                elif info.get('geographic_guess', False) or info.get('graph_guess', False):
-                    # Geographic or graph-based selection
-                    name = info.get('name', self.translate('commands.path.unknown_name'))
-                    confidence = info.get('confidence', 0.0)
-
-                    # Truncate name if too long
-                    truncation = self.translate('commands.path.truncation')
-                    name = self._truncate_to_byte_length(name, 20, truncation)
-
-                    # Add confidence indicator
-                    if confidence >= 0.9:
-                        confidence_indicator = self.high_confidence_symbol
-                    elif confidence >= 0.8:
-                        confidence_indicator = self.medium_confidence_symbol
-                    else:
-                        confidence_indicator = self.low_confidence_symbol
-
-                    # Use geographic translation key for backward compatibility, or add graph-specific if needed
-                    line = self.translate('commands.path.node_geographic', node_id=node_id, name=name, confidence=confidence_indicator)
-                else:
-                    # Single repeater found
-                    name = info.get('name', self.translate('commands.path.unknown_name'))
-
-                    truncation = self.translate('commands.path.truncation')
-                    name = self._truncate_to_byte_length(name, 27, truncation)
-
-                    line = self.translate('commands.path.node_format', node_id=node_id, name=name)
-            else:
-                # Unknown repeater
-                line = self.translate('commands.path.node_unknown', node_id=node_id)
-
-            line = self._truncate_to_byte_length(line, 150)
-
-            lines.append(line)
-
-        # Return all lines - let _send_path_response handle the splitting
+            name = ""
+            if info.get('found') and not info.get('collision'):
+                name = " ".join((info.get('name') or "").split())
+            lines.append(f"{hop}. {name or unknown}")
         return "\n".join(lines)
 
     async def _send_path_response(self, message: MeshMessage, response: str):
-        """Send path response, splitting into multiple messages if necessary"""
+        """Send up to three radio messages, keeping each hop on its own line."""
+        budget = self.get_max_message_length(message)
         prefix = await self._format_path_reply_prefix(message)
-        self.last_response = prefix + response if prefix else response
-
-        max_length = self.get_max_message_length(message)
-        prefix_len = self._count_byte_length(prefix)
-        first_segment_max = max_length - prefix_len
-        if first_segment_max < 1:
-            first_segment_max = 1
-
-        if self._count_byte_length(response) + prefix_len <= max_length:
-            await self.send_response(message, prefix + response)
-            return
-
-        lines = response.split('\n')
-        current_message = ""
-        message_count = 0
-
-        for i, line in enumerate(lines):
-            body_budget = first_segment_max if message_count == 0 else max_length
-            if self._count_byte_length(current_message) + self._count_byte_length(line) + 1 > body_budget:
-                if current_message:
-                    if i < len(lines):
-                        current_message += self.translate('commands.path.continuation_end')
-                    out = (prefix + current_message.rstrip()) if message_count == 0 else current_message.rstrip()
-                    await self.send_response(
-                        message, out,
-                        skip_user_rate_limit=(message_count > 0)
-                    )
-                    await asyncio.sleep(3.0)
-                    message_count += 1
-
-                if message_count > 0:
-                    current_message = self.translate('commands.path.continuation_start', line=line)
-                else:
-                    current_message = line
+        self.last_response = prefix + response
+        pages: list[str] = []
+        current = self._truncate_to_byte_length(prefix.rstrip(), budget)
+        lines = response.splitlines()
+        for index, line in enumerate(lines):
+            line = self._truncate_to_byte_length(line, budget)
+            joined = f"{current}\n{line}" if current else line
+            if len(joined.encode("utf-8")) <= budget:
+                current = joined
+            elif len(pages) < 2:
+                pages.append(current)
+                current = line
             else:
-                if current_message:
-                    current_message += f"\n{line}"
-                else:
-                    current_message = line
+                # Make room for the count by dropping whole rows from the last page.
+                remaining = len(lines) - index
+                last_rows = current.splitlines()
+                while True:
+                    notice = self._truncate_to_byte_length(
+                        self.translate('commands.path.hops_omitted', count=remaining), budget
+                    )
+                    current = "\n".join([*last_rows, notice])
+                    if len(current.encode("utf-8")) <= budget:
+                        break
+                    last_rows.pop()
+                    remaining += 1
+                break
 
-        if current_message:
-            out = (prefix + current_message.rstrip()) if message_count == 0 else current_message.rstrip()
-            await self.send_response(message, out, skip_user_rate_limit=True)
+        if current:
+            pages.append(current)
+        if len(pages) == 1:
+            await self.send_response(message, pages[0])
+        elif pages:
+            await self.send_response_chunked(message, pages, skip_user_rate_limit_first=False)
 
     async def _extract_path_from_recent_messages(
         self, message: Optional[MeshMessage] = None
@@ -1114,10 +1051,6 @@ class PathCommand(BaseCommand):
             self.logger.error(f"Error extracting path from current message: {e}")
             return self.translate('commands.path.error_extracting', error=str(e))
 
-    def _count_byte_length(self, text: str) -> int:
-        """Count UTF-8 byte length of text. This matches the RF packet byte limit."""
-        return len(text.encode('utf-8'))
-
     def _truncate_to_byte_length(self, text: str, max_bytes: int, ellipsis: str = "...") -> str:
         """Truncate text to fit within max UTF-8 byte length, never splitting multi-byte chars."""
         text_bytes: bytes = text.encode('utf-8')
@@ -1127,7 +1060,7 @@ class PathCommand(BaseCommand):
         ellipsis_bytes: bytes = ellipsis.encode('utf-8')
         available: int = max_bytes - len(ellipsis_bytes)
         if available <= 0:
-            return ellipsis
+            return ellipsis_bytes[:max_bytes].decode('utf-8', errors='ignore')
 
         truncated: str = text_bytes[:available].decode('utf-8', errors='ignore')
         return truncated + ellipsis

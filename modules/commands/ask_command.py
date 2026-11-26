@@ -129,7 +129,11 @@ class AskCommand(BaseCommand):
             question = message.original_content or message.content
         else:
             _, question = self.split_trigger_and_args(source)
-        text = await self.dispatcher.answer(question, message)
-        if text is None:  # BBS has already sent the reply and committed delivery.
+        answer = await self.dispatcher.answer(question, message)
+        if answer is None:  # BBS has already sent the reply and committed delivery.
             return True
-        return await send_answer(self, message, text, max_pages=self.max_pages)
+        if isinstance(answer, list):
+            if len(answer) == 1:
+                return await self.send_response(message, answer[0])
+            return await self.send_response_chunked(message, answer, skip_user_rate_limit_first=False)
+        return await send_answer(self, message, answer, max_pages=self.max_pages)
