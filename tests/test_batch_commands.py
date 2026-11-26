@@ -1,0 +1,120 @@
+"""Exercise admin batch phases against real SQLite and simulated radio events."""
+
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from meshcore.events import Event, EventDispatcher, EventType
+
+from tests import test_web_viewer
+from tests.test_scheduler_operation_claims import _make_scheduler
+
+auth_viewer = test_web_viewer.auth_viewer
+client = test_web_viewer.client
+viewer = test_web_viewer.viewer
+
+API = '/api/admin/batch-commands'
+PAGE = '/admin/batch-commands'
+KEYS = [f'{n:02x}' * 32 for n in range(1, 4)]
+
+
+def test_batch_requires_admin_even_in_open_mode(client):
+    assert client.get(PAGE).status_code == 403
+    assert client.get(API).status_code == 401
+    assert client.post(API, json={}).status_code == 401
+    assert b'Batch Commands' not in client.get('/').data
+
+
+@pytest.mark.asyncio
+async def test_batch_pilot_readback_and_pause(auth_viewer):
+    auth_client = auth_viewer.app.test_client()
+    with auth_viewer.db_manager.connection() as conn:
+        conn.executemany(
+            'INSERT INTO complete_contact_tracking (public_key, name, role) VALUES (?, ?, ?)',
+            [(key, f'Repeater {index}', 'repeater') for index, key in enumerate(KEYS, 1)],
+        )
+        conn.commit()
+    assert auth_client.get(PAGE).status_code == 302
+    assert auth_client.post(API, json={}).status_code == 401
+    auth_client.post('/login', data={'password': 'secret123'})
+    page = auth_client.get(PAGE)
+    assert page.status_code == 200 and b'Repeater 1' in page.data
+    assert page.headers['Cache-Control'] == 'no-store'
+
+    contacts = {key: {'public_key': key, 'type': 2} for key in KEYS}
+    dispatcher = EventDispatcher()
+
+    @asynccontextmanager
+    async def use(key):
+        yield SimpleNamespace(contact=contacts[key])
+
+    resolver = SimpleNamespace(use=use, identify=lambda prefix: (next(key for key in KEYS if key.startswith(prefix)), None, ''))
+    stamps = 0
+
+    async def send(contact, command, *, dst_type):
+        nonlocal stamps
+        key = contact['public_key']
+        assert dst_type == 2
+        text = 'flood.max = 12' if command == 'get flood.max' else 'OK'
+        if key == KEYS[1]:
+            text = 'ERR: refused'
+        stamps += 1
+        for kind, prefix, reply in [
+            (0, key, 'Unrelated DM'), (1, KEYS[-1] if key != KEYS[-1] else KEYS[0], 'Wrong repeater'),
+            (1, key, text),
+        ]:
+            await dispatcher.dispatch(Event(EventType.CONTACT_MSG_RECV, {
+                'pubkey_prefix': prefix[:12], 'txt_type': kind,
+                'sender_timestamp': stamps, 'text': reply,
+            }))
+        await dispatcher.queue.join()
+        return Event(EventType.MSG_SENT, {'suggested_timeout': 1000})
+
+    async def login(key, password, **kwargs):
+        assert password == ''
+        return Event(EventType.LOGIN_SUCCESS, {'is_admin': True, 'pubkey_prefix': key[:12]})
+
+    radio = SimpleNamespace(contacts=contacts, pending_contacts={}, subscribe=dispatcher.subscribe,
+                            commands=SimpleNamespace(send_cmd=AsyncMock(side_effect=send),
+                                                     send_login_sync=AsyncMock(side_effect=login)))
+    scheduler = _make_scheduler(
+        auth_viewer.db_manager, meshcore=radio, command_manager=SimpleNamespace(dm_contacts=resolver),
+        connected=True, is_radio_offline=False, is_radio_zombie=False,
+        bot_tx_rate_limiter=SimpleNamespace(wait_for_tx=AsyncMock()), logger=Mock(),
+    )
+    data = {'targets': KEYS, 'pilot': KEYS[0], 'commands': 'set flood.max 12\nregion save',
+            'checks': [{'line': 1, 'command': 'get flood.max', 'expected': 'flood.max = 12'}]}
+    assert auth_client.post(API, json={**data, 'commands': 'invalid\x00command'}).status_code == 400
+    queued = auth_client.post(API, json=data)
+    assert queued.status_code == 202
+    pilot = queued.json['id']
+    assert auth_client.get('/api/channel-operations/' + str(pilot)).status_code == 404
+    assert auth_client.post(f'{API}/{pilot}/continue', json={'action': 'run'}).status_code == 409
+
+    await dispatcher.start()
+    try:
+        await scheduler._process_radio_operations()
+        result = auth_client.get(f'{API}/{pilot}').json
+        assert result['result']['state'] == 'pilot_passed'
+        assert [row['status'] for row in result['result']['rows']][-3:] == ['verified', 'sending', 'accepted']
+        assert {call.args[0]['public_key'] for call in radio.commands.send_cmd.await_args_list} == {KEYS[0]}
+        assert result['continuation'] == 'run'
+
+        started = auth_client.post(f'{API}/{pilot}/continue', json={'action': 'run'})
+        batch = started.json['id']
+        assert auth_client.post(f'{API}/{pilot}/continue', json={'action': 'run'}).json['id'] == batch
+        await scheduler._process_radio_operations()
+        paused = auth_client.get(f'{API}/{batch}').json
+        assert paused['result']['state'] == 'paused'
+        assert paused['result']['rows'][-1]['status'] == 'rejected'
+        assert paused['continuation'] == 'skip'
+        assert {call.args[0]['public_key'] for call in radio.commands.send_cmd.await_args_list} == set(KEYS[:2])
+
+        started = auth_client.post(f'{API}/{batch}/continue', json={'action': 'skip'})
+        await scheduler._process_radio_operations()
+        completed = auth_client.get(f'{API}/{started.json["id"]}').json
+        assert completed['result']['state'] == 'finished'
+        assert {call.args[0]['public_key'] for call in radio.commands.send_cmd.await_args_list} == set(KEYS)
+    finally:
+        await dispatcher.stop()

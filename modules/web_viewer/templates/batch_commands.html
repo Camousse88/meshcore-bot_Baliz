@@ -1,0 +1,92 @@
+{% extends 'base.html' %}
+{% block title %}Batch Commands{% endblock %}
+
+{% block content %}
+<h1 class="mb-3"><i class="fas fa-terminal"></i> Batch Commands</h1>
+<div id="batch-panel" data-api="{{ url_for('batch_commands.list_jobs') }}">
+    <div id="batch-error" class="alert alert-danger d-none" role="alert"></div>
+    <div class="row g-3">
+        <div class="col-12 col-lg-7">
+            <form id="batch-form" class="card h-100">
+                <div class="card-header fw-semibold">Commands</div>
+                <div class="card-body">
+                    <label for="batch-commands" class="form-label">Repeater CLI commands, one per line</label>
+                    <textarea id="batch-commands" class="form-control font-monospace" rows="7" required spellcheck="false"
+                              autocapitalize="off" autocomplete="off"></textarea>
+                    <p class="form-text">Commands run in order. Blank lines are skipped.</p>
+                    <div class="d-flex align-items-center justify-content-between gap-2 mt-3">
+                        <h2 class="h6 mb-0">Readback checks</h2>
+                        <button type="button" id="batch-check-add" class="btn btn-sm btn-outline-secondary">Add check</button>
+                    </div>
+                    <div class="form-text mb-2">Optional. Run a read command after a numbered command and match an exact line of its reply.</div>
+                    <div id="batch-checks"></div>
+                </div>
+                <div class="card-footer">
+                    <button type="submit" id="batch-start" class="btn btn-primary">Run pilot</button>
+                </div>
+            </form>
+        </div>
+        <div class="col-12 col-lg-5">
+            <section class="card h-100">
+                <div class="card-header fw-semibold">Repeaters <span id="batch-count" class="fw-normal text-muted">0 selected</span></div>
+                <div class="card-body">
+                    {% if targets %}
+                    <label for="batch-search" class="form-label">Find a repeater</label>
+                    <input type="search" id="batch-search" class="form-control mb-2" autocomplete="off">
+                    <div id="batch-targets" class="list-group overflow-auto" style="max-height: 18rem">
+                        {% for target in targets %}
+                        <label class="list-group-item d-flex gap-2">
+                            <input type="checkbox" class="form-check-input" value="{{ target.key }}">
+                            <span class="text-break">{{ target.name }} <small class="text-muted font-monospace">{{ target.key[:12] }}</small></span>
+                        </label>
+                        {% endfor %}
+                    </div>
+                    <p id="batch-no-match" class="text-muted mt-2 d-none">No matching repeaters.</p>
+                    <label for="batch-pilot" class="form-label mt-3">Pilot repeater</label>
+                    <select id="batch-pilot" class="form-select" required form="batch-form">
+                        <option value="">Select one of the checked repeaters</option>
+                    </select>
+                    <p class="form-text mb-0">Baliz checks its admin access before sending. The other repeaters wait for your approval.</p>
+                    {% else %}
+                    <p class="text-muted mb-0">No known repeaters.</p>
+                    {% endif %}
+                </div>
+            </section>
+        </div>
+        <div class="col-12">
+            <section class="card">
+                <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+                    <span class="fw-semibold">Run log</span>
+                    <label class="visually-hidden" for="batch-history">Recent runs</label>
+                    <select id="batch-history" class="form-select form-select-sm w-auto">
+                        <option value="">Recent runs</option>
+                    </select>
+                </div>
+                <div class="card-body">
+                    <p id="batch-status" class="mb-0" aria-live="polite">Select a run or start a pilot.</p>
+                    <button type="button" id="batch-continue" class="btn btn-primary mt-2 d-none"></button>
+                    <div id="batch-log" class="table-responsive mt-3 d-none">
+                        <table class="table table-sm align-middle mb-0">
+                            <thead><tr><th scope="col">Repeater</th><th scope="col">Command</th><th scope="col">Result</th><th scope="col">Reply</th></tr></thead>
+                            <tbody id="batch-rows"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+        </div>
+    </div>
+</div>
+
+<template id="batch-check-template">
+    <div class="row g-2 mb-2 batch-check align-items-end">
+        <label class="col-3 col-md-2 small">After line<input class="form-control form-control-sm" type="number" min="1" max="30" required></label>
+        <label class="col-9 col-md-4 small">Read command<input class="form-control form-control-sm font-monospace" type="text" required autocomplete="off" autocapitalize="off"></label>
+        <label class="col-10 col-md-5 small">Expected line<input class="form-control form-control-sm font-monospace" type="text" required autocomplete="off" autocapitalize="off"></label>
+        <div class="col-2 col-md-1"><button type="button" class="btn btn-sm btn-outline-secondary" aria-label="Remove check">×</button></div>
+    </div>
+</template>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/batch_commands.js') }}" defer></script>
+{% endblock %}
