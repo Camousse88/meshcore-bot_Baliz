@@ -50,9 +50,12 @@ def make_plan(data: Any, options: list[dict[str, str]]) -> dict[str, Any]:
     """Validate the web input and freeze the targets and command order."""
     if not isinstance(data, dict):
         raise ValueError('Expected a batch plan.')
-    cli_attempts = data.get('cli_attempts', 2)
-    if type(cli_attempts) is not int or cli_attempts not in (1, 2):
-        raise ValueError('Choose one or two CLI attempts.')
+    cli_attempts = data.get('cli_attempts', 3)
+    if type(cli_attempts) is not int or not 1 <= cli_attempts <= 5:
+        raise ValueError('Choose between 1 and 5 CLI attempts.')
+    skip_on_error = data.get('skip_on_error', True)
+    if type(skip_on_error) is not bool:
+        raise ValueError('Skip on error must be true or false.')
     selected = data.get('targets')
     pilot = data.get('pilot')
     available = {target['key']: target for target in options}
@@ -92,7 +95,7 @@ def make_plan(data: Any, options: list[dict[str, str]]) -> dict[str, Any]:
         steps[step - 1].update(readback=_cli_line(check.get('command')), expected=expected.strip())
     return {
         'targets': [available[key] for key in selected], 'steps': steps,
-        'phase': phase, 'cli_attempts': cli_attempts,
+        'phase': phase, 'cli_attempts': cli_attempts, 'skip_on_error': skip_on_error,
     }
 
 
@@ -234,14 +237,32 @@ async def _admin_access(bot, contact, progress: Callable[[int, int, float], None
             reply.cancel()
 
 
+def skipped_repeater(row: dict[str, Any]) -> dict[str, Any]:
+    """Retain the failing step and its reply for the skipped repeater list."""
+    status = row['status']
+    if status == 'mismatch':
+        reason = f"Expected {row['expected']}. Received {row['check_reply']}."
+    elif status.startswith('check_'):
+        reason = row.get('check_reply', '')
+    else:
+        reason = row.get('reply', '')
+    return {
+        'target': row['target'], 'target_key': row['target_key'], 'line': row['line'],
+        'status': status, 'reason': reason,
+    }
+
+
 async def run_batch(
     bot, plan, publish: Callable[[dict[str, Any]], None], remote_cli_lock,
     *, clock_reply_deadline: Callable[[str], float],
 ) -> dict[str, Any]:
-    """Persist each result as it arrives and stop at the first unresolved step."""
+    """Persist each result, stopping or skipping on the first error per repeater."""
     phase = plan['phase']
     targets = plan['targets'][:1] if phase == 'pilot' else plan['targets']
-    result: dict[str, Any] = {'phase': phase, 'state': 'running', 'rows': []}
+    result: dict[str, Any] = {
+        'phase': phase, 'state': 'running', 'rows': [],
+        'skipped': list(plan.get('skipped', [])),
+    }
 
     def log(target, line, status, **details):
         result['rows'].append({'target': target['name'], 'target_key': target['key'], 'line': line, 'status': status, **details})
@@ -253,28 +274,25 @@ async def run_batch(
                 wait_until=time.time() + seconds, **details)
         return record
 
-    def paused(index):
-        result.update(state='paused', next_index=index + 1)
-        publish(result)
-        return result
-
     resolver = bot.command_manager.dm_contacts
     # Plans already queued or awaiting pilot approval keep their chosen behavior.
     attempts = plan.get('cli_attempts', 1)
-    for index, target in enumerate(targets):
+    skip_on_error = phase == 'batch' and plan.get('skip_on_error', False)
+
+    async def run_target(target) -> bool:
         key = target['key']
         log(target, 0, 'checking_access')
         if not _radio_ready(bot):
             log(target, 0, 'not_sent', reply='Radio unavailable.')
-            return paused(index)
+            return False
         async with remote_cli_lock, resolver.use(key) as resolved:
             contact = resolved.contact
             if not contact or contact.get('type') != 2 or str(contact.get('public_key', '')).lower() != key:
                 log(target, 0, 'not_sent', reply='Repeater contact unavailable.')
-                return paused(index)
+                return False
             if resolver.identify(key[:12])[0] != key:
                 log(target, 0, 'not_sent', reply='The repeater’s radio address is ambiguous.')
-                return paused(index)
+                return False
             # Clock sync can also elicit a CLI reply. Let its response window
             # expire before sending commands to the same repeater.
             wait = clock_reply_deadline(key) - time.monotonic()
@@ -285,7 +303,7 @@ async def run_batch(
             )
             log(target, 0, status, reply=reply)
             if status != 'access_confirmed':
-                return paused(index)
+                return False
 
             seen: set[tuple[int, str]] = set()
             for line, step in enumerate(plan['steps'], start=1):
@@ -311,7 +329,22 @@ async def run_batch(
                         status = f'check_{check_status}'
                 log(target, line, status, **details)
                 if status not in SUCCESS:
-                    return paused(index)
+                    return False
 
-    result['state'] = 'pilot_passed' if phase == 'pilot' and len(plan['targets']) > 1 else 'finished'
+        return True
+
+    for index, target in enumerate(targets):
+        if await run_target(target):
+            continue
+        if not skip_on_error:
+            result.update(state='paused', next_index=index + 1)
+            publish(result)
+            return result
+        result['skipped'].append(skipped_repeater(result['rows'][-1]))
+        publish(result)
+
+    if phase == 'pilot' and len(plan['targets']) > 1:
+        result['state'] = 'pilot_passed'
+    else:
+        result['state'] = 'finished_with_skips' if result['skipped'] else 'finished'
     return result

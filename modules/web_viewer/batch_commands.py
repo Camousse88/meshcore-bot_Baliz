@@ -5,7 +5,7 @@ import time
 
 from flask import Blueprint, abort, jsonify, render_template, request, session
 
-from ..batch_commands import OPERATION, make_plan, repeater_targets
+from ..batch_commands import OPERATION, make_plan, repeater_targets, skipped_repeater
 
 API = '/api/admin/batch-commands'
 
@@ -95,6 +95,7 @@ def register_batch_commands(viewer):
         _, job_status, created, raw_plan, raw_result, error = row
         plan = json.loads(raw_plan)
         result = json.loads(raw_result) if raw_result else {}
+        result.setdefault('skipped', plan.get('skipped', []))
         continuation = None
         if job_status == 'completed' and not child:
             if result.get('state') == 'pilot_passed':
@@ -131,6 +132,7 @@ def register_batch_commands(viewer):
                 first = 1
             elif action == 'skip' and plan['phase'] == 'batch' and result.get('state') == 'paused':
                 first = result['next_index']
+                plan['skipped'] = [*result.get('skipped', []), skipped_repeater(result['rows'][-1])]
             else:
                 return jsonify({'error': 'This batch cannot be continued.'}), 409
             if first >= len(plan['targets']):

@@ -42,6 +42,9 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
     page = auth_client.get(PAGE)
     assert page.status_code == 200 and b'Repeater 1' in page.data and b'id="batch-cli-attempts"' in page.data
     assert page.headers['Cache-Control'] == 'no-store'
+    assert b'<option value="3" selected>3</option>' in page.data
+    assert b'id="batch-skip-on-error" class="form-check-input" checked' in page.data
+    assert b'Skipped repeaters' in page.data
 
     contacts = {key: {'public_key': key, 'type': 2} for key in KEYS}
     dispatcher = EventDispatcher()
@@ -52,6 +55,7 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
 
     resolver = SimpleNamespace(use=use, identify=lambda prefix: (next(key for key in KEYS if key.startswith(prefix)), None, ''))
     stamps = 0
+    auto_run = False
 
     async def send(contact, command, *, dst_type):
         nonlocal stamps
@@ -76,7 +80,8 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         assert password == ''
         other = KEYS[-1] if key != KEYS[-1] else KEYS[0]
         await dispatcher.dispatch(Event(EventType.LOGIN_SUCCESS, {'is_admin': False, 'pubkey_prefix': other[:12]}))
-        await dispatcher.dispatch(Event(EventType.LOGIN_SUCCESS, {'is_admin': True, 'pubkey_prefix': key[:12]}))
+        is_admin = not auto_run or key != KEYS[2]
+        await dispatcher.dispatch(Event(EventType.LOGIN_SUCCESS, {'is_admin': is_admin, 'pubkey_prefix': key[:12]}))
         await dispatcher.queue.join()
         return Event(EventType.MSG_SENT, {'suggested_timeout': 1000})
 
@@ -88,7 +93,8 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         connected=True, is_radio_offline=False, is_radio_zombie=False,
         bot_tx_rate_limiter=SimpleNamespace(wait_for_tx=AsyncMock()), logger=Mock(),
     )
-    data = {'targets': KEYS, 'pilot': KEYS[0], 'commands': 'set flood.max 12\nregion save',
+    data = {'targets': KEYS, 'pilot': KEYS[0], 'skip_on_error': False,
+            'commands': 'set flood.max 12\nregion save',
             'checks': [{'line': 1, 'command': 'get flood.max', 'expected': 'flood.max = 12'}]}
     assert auth_client.post(API, json={**data, 'commands': 'invalid\x00command'}).status_code == 400
     queued = auth_client.post(API, json=data)
@@ -120,8 +126,26 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         started = auth_client.post(f'{API}/{batch}/continue', json={'action': 'skip'})
         await scheduler._process_radio_operations()
         completed = auth_client.get(f'{API}/{started.json["id"]}').json
-        assert completed['result']['state'] == 'finished'
+        assert completed['result']['state'] == 'finished_with_skips'
+        assert [(entry['target_key'], entry['reason']) for entry in completed['result']['skipped']] == [
+            (KEYS[1], 'ERR: refused'),
+        ]
         assert {call.args[0]['public_key'] for call in radio.commands.send_cmd.await_args_list} == set(KEYS)
+
+        auto_run = True
+        radio.commands.send_cmd.reset_mock()
+        started = auth_client.post(API, json={'targets': [KEYS[1], KEYS[2], KEYS[0]], 'commands': 'get flood.max'})
+        assert started.status_code == 202
+        await scheduler._process_radio_operations()
+        auto_result = auth_client.get(f'{API}/{started.json["id"]}').json
+        assert auto_result['result']['state'] == 'finished_with_skips'
+        assert auto_result['continuation'] is None
+        assert [(entry['target_key'], entry['line'], entry['reason'])
+                for entry in auto_result['result']['skipped']] == [
+            (KEYS[1], 1, 'ERR: refused'),
+            (KEYS[2], 0, 'The repeater replied without administrator access.'),
+        ]
+        assert [call.args[0]['public_key'] for call in radio.commands.send_cmd.await_args_list] == [KEYS[1], KEYS[0]]
     finally:
         await dispatcher.stop()
 
@@ -133,13 +157,20 @@ def test_batch_plan_accepts_missing_or_empty_pilot():
         plan = batch_commands.make_plan({**data, **selection}, targets)
         assert plan['phase'] == 'batch'
         assert plan['targets'] == targets
-        assert plan['cli_attempts'] == 2
+        assert plan['cli_attempts'] == 3
+        assert plan['skip_on_error'] is True
 
     with pytest.raises(ValueError, match='Select a pilot'):
         batch_commands.make_plan({**data, 'pilot': 'ff' * 32}, targets)
-    assert batch_commands.make_plan({**data, 'cli_attempts': 1}, targets)['cli_attempts'] == 1
-    with pytest.raises(ValueError, match='one or two CLI attempts'):
-        batch_commands.make_plan({**data, 'cli_attempts': 3}, targets)
+    for attempts in range(1, 6):
+        plan = batch_commands.make_plan({**data, 'cli_attempts': attempts, 'skip_on_error': False}, targets)
+        assert plan['cli_attempts'] == attempts
+        assert plan['skip_on_error'] is False
+    for attempts in (0, 6):
+        with pytest.raises(ValueError, match='between 1 and 5 CLI attempts'):
+            batch_commands.make_plan({**data, 'cli_attempts': attempts}, targets)
+    with pytest.raises(ValueError, match='Skip on error must be true or false'):
+        batch_commands.make_plan({**data, 'skip_on_error': 'false'}, targets)
 
 
 @pytest.mark.asyncio

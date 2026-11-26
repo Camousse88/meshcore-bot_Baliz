@@ -22,12 +22,21 @@
                     <div id="batch-checks"></div>
                 </div>
                 <div class="card-footer d-flex flex-wrap align-items-end justify-content-between gap-2">
-                    <div>
-                        <label for="batch-cli-attempts" class="form-label small mb-1">CLI attempts</label>
-                        <select id="batch-cli-attempts" class="form-select form-select-sm">
-                            <option value="2" selected>2 · Retry once on silence</option>
-                            <option value="1">1 · Send once</option>
-                        </select>
+                    <div class="d-flex flex-wrap align-items-end gap-3">
+                        <div>
+                            <label for="batch-cli-attempts" class="form-label small mb-1">CLI attempts</label>
+                            <select id="batch-cli-attempts" class="form-select form-select-sm">
+                                <option value="1">1</option>
+                                <option value="2">2</option>
+                                <option value="3" selected>3</option>
+                                <option value="4">4</option>
+                                <option value="5">5</option>
+                            </select>
+                        </div>
+                        <div class="form-check mb-1">
+                            <input type="checkbox" id="batch-skip-on-error" class="form-check-input" checked>
+                            <label for="batch-skip-on-error" class="form-check-label">Skip on error</label>
+                        </div>
                     </div>
                     <button type="submit" id="batch-start" class="btn btn-primary" disabled>Run batch</button>
                 </div>
@@ -76,6 +85,20 @@
                         <table class="table table-sm align-middle mb-0">
                             <thead><tr><th scope="col">Repeater</th><th scope="col">Command</th><th scope="col">Result</th><th scope="col">Reply</th></tr></thead>
                             <tbody id="batch-rows"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+        </div>
+        <div class="col-12">
+            <section class="card" aria-labelledby="batch-skipped-title">
+                <div class="card-header fw-semibold" id="batch-skipped-title">Skipped repeaters</div>
+                <div class="card-body">
+                    <p id="batch-skipped-empty" class="text-muted mb-0">No repeaters skipped in this run.</p>
+                    <div id="batch-skipped-table" class="table-responsive d-none">
+                        <table class="table table-sm align-middle mb-0">
+                            <thead><tr><th scope="col">Repeater</th><th scope="col">Step</th><th scope="col">Reason</th></tr></thead>
+                            <tbody id="batch-skipped-rows"></tbody>
                         </table>
                     </div>
                 </div>

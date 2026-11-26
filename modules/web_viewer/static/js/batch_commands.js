@@ -124,6 +124,21 @@
 
     setInterval(updateCountdowns, 250);
 
+    function displaySkipped(entries) {
+        const rows = byId('batch-skipped-rows');
+        rows.replaceChildren();
+        for (const entry of entries) {
+            const row = rows.insertRow();
+            row.insertCell().textContent = entry.target;
+            row.insertCell().textContent = entry.line ? `Command ${entry.line}` : 'Admin access';
+            const reason = row.insertCell();
+            reason.textContent = [labels[entry.status] || entry.status, entry.reason].filter(Boolean).join(' · ');
+            reason.className = 'text-break';
+        }
+        byId('batch-skipped-empty').classList.toggle('d-none', entries.length > 0);
+        byId('batch-skipped-table').classList.toggle('d-none', entries.length === 0);
+    }
+
     function display(job) {
         const result = job.result;
         running = ['pending', 'processing'].includes(job.status);
@@ -136,6 +151,7 @@
             pilot_passed: 'Pilot complete · review the replies before running the remaining repeaters',
             paused: 'Paused at the first unconfirmed command or repeater',
             finished: 'Finished',
+            finished_with_skips: 'Finished with skipped repeaters',
         };
         const state = job.status === 'completed' ? result.state : job.status;
         const subject = job.phase === 'pilot' ? job.targets[0] : job.targets.length + ' repeaters';
@@ -182,6 +198,7 @@
         }
         byId('batch-rows').replaceChildren(...nodes);
         byId('batch-log').classList.toggle('d-none', !nodes.length);
+        displaySkipped(result.skipped || []);
         updateCountdowns();
         updateStart();
     }
@@ -206,6 +223,7 @@
         action = null;
         countdowns = [];
         byId('batch-log').classList.add('d-none');
+        displaySkipped([]);
         next.classList.add('d-none');
         showError('');
         updateStart();
@@ -246,6 +264,7 @@
             pilot: pilot?.value || null,
             commands: byId('batch-commands').value,
             cli_attempts: Number(byId('batch-cli-attempts').value),
+            skip_on_error: byId('batch-skip-on-error').checked,
             checks,
         });
     });
