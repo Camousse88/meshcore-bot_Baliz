@@ -1,6 +1,7 @@
 """Admin-only web entry points for remote repeater batches."""
 
 import json
+import time
 
 from flask import Blueprint, abort, jsonify, render_template, request, session
 
@@ -102,7 +103,7 @@ def register_batch_commands(viewer):
                   and result['next_index'] < len(plan['targets'])):
                 continuation = 'skip'
         return jsonify(
-            id=job_id, status=job_status, created_at=created, phase=plan['phase'],
+            id=job_id, status=job_status, created_at=created, phase=plan['phase'], server_time=time.time(),
             result=result, error=error, continuation=continuation, next_job=child[0] if child else None,
             targets=[target['name'] for target in plan['targets']],
         )

@@ -16,6 +16,7 @@
     let running = false;
     let action = null;
     let historyHasActive = false;
+    let countdowns = [];
 
     const labels = {
         checking_access: 'Checking access',
@@ -23,6 +24,7 @@
         access_unconfirmed: 'Admin access unconfirmed',
         access_denied: 'Admin access denied',
         sending: 'Sending',
+        waiting_cli: 'Waiting for CLI reply',
         checking: 'Checking readback',
         accepted: 'Reply received · no readback',
         verified: 'Verified',
@@ -112,6 +114,16 @@
         return active?.id;
     }
 
+    function updateCountdowns() {
+        const now = performance.now();
+        for (const { element, deadline, attempt, attempts, seconds } of countdowns) {
+            const left = Math.max(0, Math.ceil((deadline - now) / 1000));
+            element.textContent = `Attempt ${attempt}/${attempts} · ${left} s left of ${Math.ceil(seconds)} s`;
+        }
+    }
+
+    setInterval(updateCountdowns, 250);
+
     function display(job) {
         const result = job.result;
         running = ['pending', 'processing'].includes(job.status);
@@ -139,6 +151,7 @@
             rows.set(entry.target_key + ':' + entry.line, entry);
         }
         const nodes = [];
+        countdowns = [];
         for (const entry of rows.values()) {
             const row = document.createElement('tr');
             const fields = [
@@ -153,10 +166,23 @@
                 if (index === 3) cell.style.whiteSpace = 'pre-wrap';
                 if (index === 2 && entry.status === 'verified') cell.className = 'text-success fw-semibold';
             }
+            if (running && Number.isFinite(entry.wait_until) && Number.isFinite(job.server_time)) {
+                const countdown = document.createElement('span');
+                countdown.className = 'd-block small text-muted text-nowrap';
+                row.cells[2].append(countdown);
+                countdowns.push({
+                    element: countdown,
+                    deadline: performance.now() + (entry.wait_until - job.server_time) * 1000,
+                    attempt: entry.attempt,
+                    attempts: entry.attempts,
+                    seconds: entry.wait_seconds,
+                });
+            }
             nodes.push(row);
         }
         byId('batch-rows').replaceChildren(...nodes);
         byId('batch-log').classList.toggle('d-none', !nodes.length);
+        updateCountdowns();
         updateStart();
     }
 
@@ -178,6 +204,8 @@
         current = id ? Number(id) : null;
         running = Boolean(current);
         action = null;
+        countdowns = [];
+        byId('batch-log').classList.add('d-none');
         next.classList.add('d-none');
         showError('');
         updateStart();
@@ -217,6 +245,7 @@
             targets: selected().map((input) => input.value),
             pilot: pilot?.value || null,
             commands: byId('batch-commands').value,
+            cli_attempts: Number(byId('batch-cli-attempts').value),
             checks,
         });
     });

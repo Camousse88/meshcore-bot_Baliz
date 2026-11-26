@@ -21,7 +21,14 @@
                     <div class="form-text mb-2">Optional. Run a read command after a numbered command and match an exact line of its reply.</div>
                     <div id="batch-checks"></div>
                 </div>
-                <div class="card-footer">
+                <div class="card-footer d-flex flex-wrap align-items-end justify-content-between gap-2">
+                    <div>
+                        <label for="batch-cli-attempts" class="form-label small mb-1">CLI attempts</label>
+                        <select id="batch-cli-attempts" class="form-select form-select-sm">
+                            <option value="2" selected>2 · Retry once on silence</option>
+                            <option value="1">1 · Send once</option>
+                        </select>
+                    </div>
                     <button type="submit" id="batch-start" class="btn btn-primary" disabled>Run batch</button>
                 </div>
             </form>

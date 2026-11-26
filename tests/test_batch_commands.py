@@ -40,7 +40,7 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
     assert auth_client.post(API, json={}).status_code == 401
     auth_client.post('/login', data={'password': 'secret123'})
     page = auth_client.get(PAGE)
-    assert page.status_code == 200 and b'Repeater 1' in page.data
+    assert page.status_code == 200 and b'Repeater 1' in page.data and b'id="batch-cli-attempts"' in page.data
     assert page.headers['Cache-Control'] == 'no-store'
 
     contacts = {key: {'public_key': key, 'type': 2} for key in KEYS}
@@ -102,6 +102,7 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         await scheduler._process_radio_operations()
         result = auth_client.get(f'{API}/{pilot}').json
         assert result['result']['state'] == 'pilot_passed'
+        assert isinstance(result['server_time'], float)
         assert [row['status'] for row in result['result']['rows']][-3:] == ['verified', 'sending', 'accepted']
         assert {call.args[0]['public_key'] for call in radio.commands.send_cmd.await_args_list} == {KEYS[0]}
         assert result['continuation'] == 'run'
@@ -132,9 +133,13 @@ def test_batch_plan_accepts_missing_or_empty_pilot():
         plan = batch_commands.make_plan({**data, **selection}, targets)
         assert plan['phase'] == 'batch'
         assert plan['targets'] == targets
+        assert plan['cli_attempts'] == 2
 
     with pytest.raises(ValueError, match='Select a pilot'):
         batch_commands.make_plan({**data, 'pilot': 'ff' * 32}, targets)
+    assert batch_commands.make_plan({**data, 'cli_attempts': 1}, targets)['cli_attempts'] == 1
+    with pytest.raises(ValueError, match='one or two CLI attempts'):
+        batch_commands.make_plan({**data, 'cli_attempts': 3}, targets)
 
 
 @pytest.mark.asyncio
@@ -146,7 +151,7 @@ def test_batch_plan_accepts_missing_or_empty_pilot():
 async def test_admin_only_retries_after_silence(monkeypatch, responses, status):
     monkeypatch.setattr(batch_commands, 'LOGIN_MIN_WAIT', 0.01)
     monkeypatch.setattr(batch_commands, 'LOGIN_MAX_WAIT', 0.01)
-    monkeypatch.setattr(batch_commands, 'LOGIN_RETRY_DELAY', 0.001)
+    monkeypatch.setattr(batch_commands, 'RETRY_DELAY', 0.001)
     dispatcher = EventDispatcher()
     queued = iter(responses)
 
@@ -175,3 +180,45 @@ async def test_admin_only_retries_after_silence(monkeypatch, responses, status):
 def test_cli_timeout_uses_estimate_within_bounds(estimate, seconds):
     event = Event(EventType.MSG_SENT, {'suggested_timeout': estimate})
     assert batch_commands._reply_timeout(event, minimum=60, maximum=120) == seconds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('attempts', 'responses', 'status'), [
+    (2, [None, 'OK'], 'accepted'),
+    (2, ['ERR: refused'], 'rejected'),
+    (1, [None], 'no_reply'),
+])
+async def test_cli_attempts_retry_only_after_silence(monkeypatch, attempts, responses, status):
+    monkeypatch.setattr(batch_commands, 'CLI_MIN_WAIT', 0.01)
+    monkeypatch.setattr(batch_commands, 'CLI_MAX_WAIT', 0.01)
+    monkeypatch.setattr(batch_commands, 'RETRY_DELAY', 0.001)
+    key = KEYS[0]
+    contact = {'public_key': key, 'type': 2}
+    dispatcher = EventDispatcher()
+    queued = iter(responses)
+
+    async def send_cli(contact, command, *, dst_type):
+        response = next(queued)
+        if response:
+            await dispatcher.dispatch(Event(EventType.CONTACT_MSG_RECV, {
+                'pubkey_prefix': key[:12], 'sender_timestamp': 1, 'txt_type': 1, 'text': response,
+            }))
+            await dispatcher.queue.join()
+        return Event(EventType.MSG_SENT, {'suggested_timeout': 1})
+
+    radio = SimpleNamespace(subscribe=dispatcher.subscribe, contacts={key: contact}, pending_contacts={},
+                            commands=SimpleNamespace(send_cmd=AsyncMock(side_effect=send_cli)))
+    bot = SimpleNamespace(meshcore=radio, connected=True, is_radio_offline=False, is_radio_zombie=False,
+                          bot_tx_rate_limiter=SimpleNamespace(wait_for_tx=AsyncMock()))
+    progress = Mock()
+    await dispatcher.start()
+    try:
+        actual, _ = await batch_commands._send_cli(bot, contact, 'get flood.max', set(), attempts, progress)
+        assert actual == status
+        assert radio.commands.send_cmd.await_count == len(responses)
+        assert progress.call_count == responses.count(None)
+        if None in responses:
+            progress.assert_any_call(1, attempts, 0.01)
+        assert dispatcher.subscriptions == []
+    finally:
+        await dispatcher.stop()
