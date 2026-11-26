@@ -8,6 +8,7 @@ import asyncio
 import math
 import re
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from typing import Any, Optional, Union
 
@@ -520,7 +521,9 @@ class GlobalWxCommand(WeatherCommandMixin, BaseCommand):
         if (default_location or self._location_label_adds_information(location, address_info)
                 or isinstance(getattr(message, "capture_sink", None), list)):
             # The assistant needs the provider's actual place to ground its prose.
-            location_display = self._format_location_display(address_info, geocode_result, location)
+            location_display = self._format_location_display(
+                address_info, geocode_result, location, prefer_requested=not default_location
+            )
         self.logger.debug(f"Formatted location_display: '{location_display}' from location: '{location}'")
         prefix = f"{location_display}: " if location_display else ""
 
@@ -717,13 +720,16 @@ class GlobalWxCommand(WeatherCommandMixin, BaseCommand):
         abbreviation, _ = normalize_us_state(state)
         return (abbreviation or self._get_state_abbreviation(state.strip())).upper()
 
-    def _format_location_display(self, address_info: dict, geocode_result: Any, fallback: str) -> str:
+    def _format_location_display(
+        self, address_info: Optional[dict], geocode_result: Any, fallback: str, *, prefer_requested: bool = True
+    ) -> str:
         """Format location name for display from address info - returns 'City, CountryCode' format.
 
         Args:
             address_info: Dictionary containing address details.
             geocode_result: Full geocode result object.
             fallback: Fallback location string if detailed info is missing.
+            prefer_requested: Prefer a geocoder label matching the requested place.
 
         Returns:
             str: Formatted location string (e.g., "Seattle, US").
@@ -733,7 +739,8 @@ class GlobalWxCommand(WeatherCommandMixin, BaseCommand):
         if address_info:
             country_code = address_info.get('country_code', '').upper()
 
-        city = self._display_city(address_info, geocode_result)
+        city = self._requested_place_label(fallback, address_info, geocode_result) if prefer_requested else None
+        city = city or self._display_city(address_info, geocode_result)
 
         # For US locations, include state abbreviation
         if country_code == 'US':
@@ -762,7 +769,32 @@ class GlobalWxCommand(WeatherCommandMixin, BaseCommand):
 
         return self._fallback_location_label(fallback, country_code)
 
-    def _display_city(self, address_info: dict, geocode_result: Any) -> Optional[str]:
+    def _requested_place_label(
+        self, location: str, address_info: Optional[dict], geocode_result: Any
+    ) -> Optional[str]:
+        """Keep a confirmed place name when a reverse lookup also names a smaller locality."""
+        if self._COORDINATES_RE.match(location) or self._ZIP_RE.match(location.strip()):
+            return None
+
+        def name_key(value: str) -> list[str]:
+            folded = unicodedata.normalize("NFKD", value.casefold())
+            return re.findall(r"[^\W_]+", "".join(c for c in folded if not unicodedata.combining(c)))
+
+        requested = name_key(location.partition(",")[0])
+        if not requested:
+            return None
+        address = address_info or {}
+        candidates = [
+            address.get(field, "") for field in
+            ("city", "town", "village", "municipality", "hamlet", "city_district")
+        ]
+        raw = getattr(geocode_result, "raw", None)
+        display_name = raw.get("display_name") if isinstance(raw, dict) else None
+        if isinstance(display_name, str):
+            candidates.extend(part.strip() for part in display_name.split(","))
+        return next((name for name in candidates if isinstance(name, str) and name_key(name) == requested), None)
+
+    def _display_city(self, address_info: Optional[dict], geocode_result: Any) -> Optional[str]:
         """The city part of _format_location_display: address fields, then display_name."""
         # Try to get city name from address_info (this is more reliable than display_name)
         city = None

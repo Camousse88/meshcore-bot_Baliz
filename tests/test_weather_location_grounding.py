@@ -1,15 +1,25 @@
 """Weather prose must keep the place returned by the weather capability."""
 
+import json
 from unittest.mock import AsyncMock
 
 import pytest
 
+from modules.assistant.catalog import parse_plan
 from modules.assistant.dispatcher import AssistantDispatcher
 from tests.conftest import mock_message
 from tests.test_assistant_integration import setup_bot
 
 
-async def weather_reply(bot, place, source, rendered, *, default=False):
+def forecast_plan(question, location="", period="today"):
+    return parse_plan(json.dumps({
+        "route": "weather",
+        "operation": "forecast",
+        "args": {"location": location, "period": period},
+    }), question, {"weather"})
+
+
+async def weather_reply(bot, place, source, rendered, *, default=False, classifier_location=None):
     commands, _ = setup_bot(bot)
     bot.config.set("Weather", "default_city", "Bretagne")
     bot.config.set("Weather", "default_location_label", "En Bretagne")
@@ -22,10 +32,12 @@ async def weather_reply(bot, place, source, rendered, *, default=False):
 
     commands["wx"].execute = AsyncMock(side_effect=execute)
     commands["llm"].service.rephrase_tool_result = AsyncMock(return_value=rendered)
-    question = "météo" if default else f"météo {place} ?"
+    question = "météo" if default else f"meteo {place}"
+    location = classifier_location if classifier_location is not None else place
+    plan = forecast_plan(question, location)
     dispatcher = commands["ask"].dispatcher
     result = await dispatcher._weather_tool(
-        question, mock_message(content=question), {"location": "" if default else place, "period": "today"}
+        question, mock_message(content=question), plan.args
     )
     return result, captured, commands["llm"].service.rephrase_tool_result.await_args
 
@@ -43,6 +55,30 @@ async def test_rejects_brest_replacing_the_provider_city(command_mock_bot, place
     assert place in answer
     assert "Brest" not in answer
     assert "Brest" not in prompt.kwargs["context"]
+
+
+@pytest.mark.asyncio
+async def test_short_weather_request_keeps_plestin_when_classifier_omits_it(command_mock_bot):
+    answer, called, _ = await weather_reply(
+        command_mock_bot,
+        "plestin",
+        "Plestin-les-Grèves, FR: Aujourd'hui: Couvert 13°C",
+        None,
+        classifier_location="",
+    )
+    assert called == ["wx plestin"]
+    assert answer.startswith("Plestin-les-Grèves")
+
+
+@pytest.mark.parametrize(("question", "period", "location"), [
+    ("Quelle météo demain à Plestin-les-Grèves ?", "tomorrow", "Plestin-les-Grèves"),
+    ("météo Saint-Brieuc ce soir s’il te plaît", "today", "Saint-Brieuc"),
+    ("weather in London today?", "today", "London"),
+    ("météo de demain", "tomorrow", ""),
+    ("météo ici ce soir", "today", ""),
+])
+def test_short_forecast_recovery_preserves_place_and_period(question, period, location):
+    assert forecast_plan(question, period=period).args == {"location": location, "period": period}
 
 
 @pytest.mark.asyncio

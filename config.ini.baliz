@@ -292,9 +292,6 @@ graph_path_validation_obs_divisor = 50.0
 graph_startup_load_days = 0
 graph_capture_enabled = true
 star_bias_multiplier = 2.5
-high_confidence_symbol = 🎯
-medium_confidence_symbol = 📍
-low_confidence_symbol = ❓
 
 [Joke_Command]
 enabled = false

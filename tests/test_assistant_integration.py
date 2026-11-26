@@ -424,10 +424,40 @@ async def test_rf_adapter_preserves_message_metadata_and_captures_output(command
     assert original.capture_sink is None and original.content == f"baliz {route}"
 
 
+async def test_path_question_preserves_three_numbered_pages(command_mock_bot):
+    commands, sent = setup_bot(command_mock_bot, max_pages=1)
+    ask = commands["ask"]
+    path = commands["path"]
+    question = "par quels répéteurs est passé mon message ?"
+    commands["llm"].service.rephrase_tool_result = AsyncMock()
+    path.get_max_message_length = lambda _msg: 72
+    nodes = [f"{hop:04X}" for hop in range(1, 10)]
+    names = [f"Fr29_Répéteur_{hop}" for hop in range(1, 10)]
+    path._lookup_repeater_names = AsyncMock(return_value={
+        node: {"found": True, "name": name} for node, name in zip(nodes, names, strict=True)
+    })
+    message = mock_message(
+        content=f"Baliz, {question}", reply_scope="fr-bre",
+        routing_info={"path_length": len(nodes), "path_nodes": nodes, "bytes_per_hop": 2},
+    )
+
+    with patch("modules.assistant.semantic_router.post_chat",
+               return_value=model_reply('{"function":"path.message","args":{}}')):
+        assert await ask.execute(message)
+    assert len(sent) == 3
+    assert all(original is message and len(page.encode("utf-8")) <= 72 for original, page in sent)
+    assert "\n".join(page for _, page in sent).splitlines() == [
+        f"{hop}. {name}" for hop, name in enumerate(names, start=1)
+    ]
+    commands["llm"].service.rephrase_tool_result.assert_not_awaited()
+
+
 async def test_path_adapter_explains_missing_message_path(command_mock_bot):
     commands, sent = setup_bot(command_mock_bot)
     commands["path"].execute = AsyncMock(return_value=True)
-    await commands["ask"].execute(mock_message(content="baliz donne-moi le chemin"))
+    with patch("modules.assistant.semantic_router.post_chat",
+               return_value=model_reply('{"function":"path.message","args":{}}')):
+        await commands["ask"].execute(mock_message(content="baliz donne-moi le chemin"))
     assert sent[0][1] == "Ce message ne contient pas de chemin radio exploitable."
 
 

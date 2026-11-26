@@ -181,7 +181,7 @@ class TestPathCommandMinimumPathBytes:
         assert "Tip:2" in out
 
     @pytest.mark.asyncio
-    async def test_runs_lookup_when_hops_meet_minimum(self, path_command, mock_bot):
+    async def test_runs_lookup_when_hops_meet_minimum(self, path_command):
         path_command.minimum_path_bytes = 2
         called = []
 
@@ -190,14 +190,9 @@ class TestPathCommandMinimumPathBytes:
             return {nid: {"found": True, "name": "R"} for nid in node_ids}
 
         path_command._lookup_repeater_names = capture_lookup
-        mock_bot.translator.translate = Mock(
-            side_effect=lambda key, **kwargs: (
-                f"{kwargs['node_id']}: {kwargs['name']}" if key == "commands.path.node_format" else key
-            )
-        )
         out = await path_command._decode_path("0102,ABCD")
         assert called == [["0102", "ABCD"]]
-        assert "0102" in out
+        assert out == "1. R\n2. R"
 
     @pytest.mark.asyncio
     async def test_routing_info_bytes_per_hop_authoritative(self, path_command, mock_bot):

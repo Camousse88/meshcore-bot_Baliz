@@ -36,7 +36,7 @@ class AssistantDispatcher:
         check = command.can_use_service if service else command.can_execute
         return bool(check(message))
 
-    async def answer(self, question: str, message: MeshMessage) -> str | None:
+    async def answer(self, question: str, message: MeshMessage) -> str | list[str] | None:
         if not sender_may_use_llm(self.owner.bot, message):
             return ""
         if not question.strip():
@@ -72,7 +72,7 @@ class AssistantDispatcher:
             self.owner.logger.exception("Assistant capability failed: %s", decision.route.value)
             return "Ce traitement est momentanément indisponible."
 
-    async def _dispatch(self, decision: Decision, message: MeshMessage) -> str | None:
+    async def _dispatch(self, decision: Decision, message: MeshMessage) -> str | list[str] | None:
         route = decision.route
         if route.value not in self.owner.enabled_routes:
             return f"La fonction {route.value} est désactivée."
@@ -143,7 +143,7 @@ class AssistantDispatcher:
                 return result
         return split_reply(source, budget, max_pages=1)[0]
 
-    async def _rf_tool(self, name: str, question: str, message: MeshMessage) -> str:
+    async def _rf_tool(self, name: str, question: str, message: MeshMessage) -> str | list[str]:
         # Existing RF commands have no pure service yet. An explicit adapter uses
         # the established task-local capture contract, never monkeypatches send.
         from ..commands.path_command import PathCommand
@@ -163,30 +163,30 @@ class AssistantDispatcher:
             self.record_function("test.receive" if name == "test" else "path.message")
             command.record_execution(message.sender_id or None)
             await command.execute(cloned)
-            if cloned.capture_sink:
-                raw_answer = "\n".join(cloned.capture_sink)
-                if name == "test":
-                    llm = self._command("llm")
-                    if self._allowed(llm, message, service=True):
-                        measurements = self._reception_measurements(message, raw_answer)
-                        reformulated = await llm.service.rephrase_tool_result(
-                            question,
-                            measurements,
-                            message=message,
-                            context=(
-                                "Il s'agit de la mesure de réception du message par le bot. "
-                                "Réponds directement par oui et reformule brièvement les mesures. "
-                                "Ne qualifie pas la liaison (bonne, moyenne, faible ou médiocre) "
-                                "si cette qualification n'est pas déjà présente dans les données."
-                            ),
-                            max_length=220,
-                        )
-                        if reformulated:
-                            return reformulated
-                return await self._render_tool(question, raw_answer, message)
             if name == "path":
-                return "Ce message ne contient pas de chemin radio exploitable."
-            return "Ce message ne contient pas de mesure radio exploitable."
+                return cloned.capture_sink or "Ce message ne contient pas de chemin radio exploitable."
+            if not cloned.capture_sink:
+                return "Ce message ne contient pas de mesure radio exploitable."
+
+            raw_answer = "\n".join(cloned.capture_sink)
+            llm = self._command("llm")
+            if self._allowed(llm, message, service=True):
+                measurements = self._reception_measurements(message, raw_answer)
+                reformulated = await llm.service.rephrase_tool_result(
+                    question,
+                    measurements,
+                    message=message,
+                    context=(
+                        "Il s'agit de la mesure de réception du message par le bot. "
+                        "Réponds directement par oui et reformule brièvement les mesures. "
+                        "Ne qualifie pas la liaison (bonne, moyenne, faible ou médiocre) "
+                        "si cette qualification n'est pas déjà présente dans les données."
+                    ),
+                    max_length=220,
+                )
+                if reformulated:
+                    return reformulated
+            return await self._render_tool(question, raw_answer, message)
 
     @staticmethod
     def _measurement_reply(message: MeshMessage, metrics: tuple[str, ...]) -> str:

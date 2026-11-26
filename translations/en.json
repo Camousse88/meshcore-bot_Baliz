@@ -492,6 +492,7 @@
       "continuation_start": "...\n{line}",
       "continuation_end": "\n...",
       "truncation": "...",
+      "hops_omitted": "+{count} more hops",
       "unknown_name": "Unknown",
       "repeater_resolution_deferred": "Path: {path}\n\n💡 Tip: Repeater identification requires {minimum_path_bytes}-byte paths."
     },
