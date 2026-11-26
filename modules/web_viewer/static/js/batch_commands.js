@@ -44,17 +44,18 @@
     }
 
     function updateStart() {
-        start.disabled = posting || running || historyHasActive || !pilot?.value;
+        start.disabled = posting || running || historyHasActive || !selected().length;
+        start.textContent = pilot?.value ? 'Run pilot' : 'Run batch';
     }
 
     function updatePilot() {
         const previous = pilot.value;
         const selectedTargets = selected();
-        pilot.replaceChildren(new Option('Select one of the checked repeaters', ''));
+        pilot.replaceChildren(new Option('No pilot — run the batch directly', ''));
         for (const input of selectedTargets) {
             pilot.add(new Option(input.parentElement.textContent.trim(), input.value));
         }
-        pilot.value = selectedTargets.length === 1 ? selectedTargets[0].value : previous;
+        pilot.value = selectedTargets.some((input) => input.value === previous) ? previous : '';
         byId('batch-count').textContent = selectedTargets.length + ' selected';
         updateStart();
     }
@@ -213,7 +214,7 @@
         });
         submit(api, {
             targets: selected().map((input) => input.value),
-            pilot: pilot.value,
+            pilot: pilot?.value || null,
             commands: byId('batch-commands').value,
             checks,
         });

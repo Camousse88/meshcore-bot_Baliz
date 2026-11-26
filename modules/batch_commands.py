@@ -40,7 +40,7 @@ def _cli_line(value: Any) -> str:
 
 
 def make_plan(data: Any, options: list[dict[str, str]]) -> dict[str, Any]:
-    """Validate the web input and freeze the exact pilot, targets and command order."""
+    """Validate the web input and freeze the targets and command order."""
     if not isinstance(data, dict):
         raise ValueError('Expected a batch plan.')
     selected = data.get('targets')
@@ -49,8 +49,15 @@ def make_plan(data: Any, options: list[dict[str, str]]) -> dict[str, Any]:
     if (not isinstance(selected, list) or not 1 <= len(selected) <= MAX_TARGETS
             or any(not isinstance(key, str) or key not in available for key in selected)):
         raise ValueError(f'Select between 1 and {MAX_TARGETS} known repeaters.')
-    if len(set(selected)) != len(selected) or not isinstance(pilot, str) or pilot not in selected:
-        raise ValueError('Select a pilot from the chosen repeaters.')
+    if len(set(selected)) != len(selected):
+        raise ValueError('Select each repeater once.')
+    if pilot is not None and pilot != '':
+        if not isinstance(pilot, str) or pilot not in selected:
+            raise ValueError('Select a pilot from the chosen repeaters.')
+        selected = [pilot, *(key for key in selected if key != pilot)]
+        phase = 'pilot'
+    else:
+        phase = 'batch'
     lines = data.get('commands')
     if not isinstance(lines, str) or len(lines) > MAX_COMMANDS * (DM_BODY_LIMIT + 2):
         raise ValueError('Enter the commands, one per line.')
@@ -73,8 +80,7 @@ def make_plan(data: Any, options: list[dict[str, str]]) -> dict[str, Any]:
         if 'readback' in steps[step - 1]:
             raise ValueError('Use one readback per command.')
         steps[step - 1].update(readback=_cli_line(check.get('command')), expected=expected.strip())
-    return {'targets': [available[pilot], *(available[key] for key in selected if key != pilot)],
-            'steps': steps, 'phase': 'pilot'}
+    return {'targets': [available[key] for key in selected], 'steps': steps, 'phase': phase}
 
 
 def _radio_ready(bot) -> bool:

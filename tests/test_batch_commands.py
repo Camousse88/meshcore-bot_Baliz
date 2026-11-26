@@ -118,3 +118,17 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         assert {call.args[0]['public_key'] for call in radio.commands.send_cmd.await_args_list} == set(KEYS)
     finally:
         await dispatcher.stop()
+
+
+def test_batch_plan_accepts_missing_or_empty_pilot():
+    from modules.batch_commands import make_plan
+
+    targets = [{'key': key, 'name': str(index)} for index, key in enumerate(KEYS)]
+    data = {'targets': KEYS, 'commands': 'region save'}
+    for selection in ({}, {'pilot': None}, {'pilot': ''}):
+        plan = make_plan({**data, **selection}, targets)
+        assert plan['phase'] == 'batch'
+        assert plan['targets'] == targets
+
+    with pytest.raises(ValueError, match='Select a pilot'):
+        make_plan({**data, 'pilot': 'ff' * 32}, targets)

@@ -22,7 +22,7 @@
                     <div id="batch-checks"></div>
                 </div>
                 <div class="card-footer">
-                    <button type="submit" id="batch-start" class="btn btn-primary">Run pilot</button>
+                    <button type="submit" id="batch-start" class="btn btn-primary" disabled>Run batch</button>
                 </div>
             </form>
         </div>
@@ -42,11 +42,11 @@
                         {% endfor %}
                     </div>
                     <p id="batch-no-match" class="text-muted mt-2 d-none">No matching repeaters.</p>
-                    <label for="batch-pilot" class="form-label mt-3">Pilot repeater</label>
-                    <select id="batch-pilot" class="form-select" required form="batch-form">
-                        <option value="">Select one of the checked repeaters</option>
+                    <label for="batch-pilot" class="form-label mt-3">Pilot repeater (optional)</label>
+                    <select id="batch-pilot" class="form-select" form="batch-form">
+                        <option value="">No pilot — run the batch directly</option>
                     </select>
-                    <p class="form-text mb-0">Baliz checks its admin access before sending. The other repeaters wait for your approval.</p>
+                    <p class="form-text mb-0">When selected, the pilot runs first. You can review its replies before launching the rest.</p>
                     {% else %}
                     <p class="text-muted mb-0">No known repeaters.</p>
                     {% endif %}
@@ -63,7 +63,7 @@
                     </select>
                 </div>
                 <div class="card-body">
-                    <p id="batch-status" class="mb-0" aria-live="polite">Select a run or start a pilot.</p>
+                    <p id="batch-status" class="mb-0" aria-live="polite">Select a recent run or start a new one.</p>
                     <button type="button" id="batch-continue" class="btn btn-primary mt-2 d-none"></button>
                     <div id="batch-log" class="table-responsive mt-3 d-none">
                         <table class="table table-sm align-middle mb-0">
