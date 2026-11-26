@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from meshcore.events import Event, EventDispatcher, EventType
 
+from modules import batch_commands
 from tests import test_web_viewer
 from tests.test_scheduler_operation_claims import _make_scheduler
 
@@ -71,13 +72,17 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         await dispatcher.queue.join()
         return Event(EventType.MSG_SENT, {'suggested_timeout': 1000})
 
-    async def login(key, password, **kwargs):
+    async def login(key, password):
         assert password == ''
-        return Event(EventType.LOGIN_SUCCESS, {'is_admin': True, 'pubkey_prefix': key[:12]})
+        other = KEYS[-1] if key != KEYS[-1] else KEYS[0]
+        await dispatcher.dispatch(Event(EventType.LOGIN_SUCCESS, {'is_admin': False, 'pubkey_prefix': other[:12]}))
+        await dispatcher.dispatch(Event(EventType.LOGIN_SUCCESS, {'is_admin': True, 'pubkey_prefix': key[:12]}))
+        await dispatcher.queue.join()
+        return Event(EventType.MSG_SENT, {'suggested_timeout': 1000})
 
     radio = SimpleNamespace(contacts=contacts, pending_contacts={}, subscribe=dispatcher.subscribe,
                             commands=SimpleNamespace(send_cmd=AsyncMock(side_effect=send),
-                                                     send_login_sync=AsyncMock(side_effect=login)))
+                                                     send_login=AsyncMock(side_effect=login)))
     scheduler = _make_scheduler(
         auth_viewer.db_manager, meshcore=radio, command_manager=SimpleNamespace(dm_contacts=resolver),
         connected=True, is_radio_offline=False, is_radio_zombie=False,
@@ -121,14 +126,52 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
 
 
 def test_batch_plan_accepts_missing_or_empty_pilot():
-    from modules.batch_commands import make_plan
-
     targets = [{'key': key, 'name': str(index)} for index, key in enumerate(KEYS)]
     data = {'targets': KEYS, 'commands': 'region save'}
     for selection in ({}, {'pilot': None}, {'pilot': ''}):
-        plan = make_plan({**data, **selection}, targets)
+        plan = batch_commands.make_plan({**data, **selection}, targets)
         assert plan['phase'] == 'batch'
         assert plan['targets'] == targets
 
     with pytest.raises(ValueError, match='Select a pilot'):
-        make_plan({**data, 'pilot': 'ff' * 32}, targets)
+        batch_commands.make_plan({**data, 'pilot': 'ff' * 32}, targets)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('responses', 'status'), [
+    ([None, EventType.LOGIN_SUCCESS], 'access_confirmed'),
+    ([EventType.LOGIN_FAILED], 'access_denied'),
+    ([None, None], 'access_unconfirmed'),
+])
+async def test_admin_only_retries_after_silence(monkeypatch, responses, status):
+    monkeypatch.setattr(batch_commands, 'LOGIN_MIN_WAIT', 0.01)
+    monkeypatch.setattr(batch_commands, 'LOGIN_MAX_WAIT', 0.01)
+    monkeypatch.setattr(batch_commands, 'LOGIN_RETRY_DELAY', 0.001)
+    dispatcher = EventDispatcher()
+    queued = iter(responses)
+
+    async def login(key, password):
+        response = next(queued)
+        if response:
+            await dispatcher.dispatch(Event(response, {'is_admin': True, 'pubkey_prefix': key[:12]}))
+            await dispatcher.queue.join()
+        return Event(EventType.MSG_SENT, {'suggested_timeout': 1000})
+
+    radio = SimpleNamespace(subscribe=dispatcher.subscribe, commands=SimpleNamespace(send_login=AsyncMock(side_effect=login)))
+    bot = SimpleNamespace(meshcore=radio, connected=True, is_radio_offline=False, is_radio_zombie=False,
+                          bot_tx_rate_limiter=SimpleNamespace(wait_for_tx=AsyncMock()))
+    progress = Mock()
+    await dispatcher.start()
+    try:
+        actual, _ = await batch_commands._admin_access(bot, {'public_key': KEYS[0]}, progress)
+        assert actual == status
+        assert radio.commands.send_login.await_count == len(responses)
+        assert dispatcher.subscriptions == []
+    finally:
+        await dispatcher.stop()
+
+
+@pytest.mark.parametrize(('estimate', 'seconds'), [(500, 60), (40000, 88), (100000, 120)])
+def test_cli_timeout_uses_estimate_within_bounds(estimate, seconds):
+    event = Event(EventType.MSG_SENT, {'suggested_timeout': estimate})
+    assert batch_commands._reply_timeout(event, minimum=60, maximum=120) == seconds

@@ -21,6 +21,7 @@
         checking_access: 'Checking access',
         access_confirmed: 'Admin access confirmed',
         access_unconfirmed: 'Admin access unconfirmed',
+        access_denied: 'Admin access denied',
         sending: 'Sending',
         checking: 'Checking readback',
         accepted: 'Reply received · no readback',

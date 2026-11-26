@@ -18,6 +18,13 @@ MAX_COMMANDS = 30
 FULL_KEY = re.compile(r'[0-9a-f]{64}')
 ERROR_REPLY = re.compile(r'^(?:err\b|error\b|unknown (?:cmd|command)\b|invalid\b|usage\b|denied\b)', re.I)
 SUCCESS = {'accepted', 'verified'}
+LOGIN_MIN_WAIT = 45
+LOGIN_MAX_WAIT = 90
+LOGIN_ATTEMPTS = 2
+LOGIN_RETRY_DELAY = 2
+CLI_MIN_WAIT = 60
+CLI_MAX_WAIT = 120
+COMPANION_TIMEOUT = 15
 
 
 def repeater_targets(conn) -> list[dict[str, str]]:
@@ -87,6 +94,21 @@ def _radio_ready(bot) -> bool:
     return bool(bot.connected and bot.meshcore and not bot.is_radio_offline and not bot.is_radio_zombie)
 
 
+def _reply_timeout(result, *, minimum: float, maximum: float) -> float:
+    payload = getattr(result, 'payload', None)
+    suggested_ms = payload.get('suggested_timeout', 0) if isinstance(payload, dict) else 0
+    if type(suggested_ms) not in (int, float) or suggested_ms <= 0:
+        return minimum
+    # A scheduled send's estimate is in milliseconds. Allow time for the
+    # encrypted remote reply to traverse the mesh and reach the host.
+    return max(minimum, min(maximum, suggested_ms / 1000 * 2 + 8))
+
+
+def _companion_rejected(result) -> bool:
+    return (getattr(result, 'type', None) == EventType.ERROR
+            and (getattr(result, 'payload', None) or {}).get('reason') != 'no_event_received')
+
+
 async def _send_cli(bot, contact, command, seen) -> tuple[str, str]:
     # Repeater firmware uses second-resolution timestamps to deduplicate commands.
     await asyncio.sleep(1.1)
@@ -108,39 +130,77 @@ async def _send_cli(bot, contact, command, seen) -> tuple[str, str]:
             return 'not_sent', 'CLI reply capture unavailable.'
         try:
             result = await asyncio.wait_for(
-                bot.meshcore.commands.send_cmd(contact, command, dst_type=2), timeout=15
+                bot.meshcore.commands.send_cmd(contact, command, dst_type=2), timeout=COMPANION_TIMEOUT
             )
         except (OSError, TimeoutError):
-            return 'no_reply', 'Transmission could not be confirmed.'
-        if getattr(result, 'type', None) != EventType.MSG_SENT:
-            if (getattr(result, 'type', None) == EventType.ERROR
-                    and getattr(result, 'payload', {}).get('reason') != 'no_event_received'):
-                return 'not_sent', 'The companion rejected the transmission.'
-            return 'no_reply', 'Transmission could not be confirmed.'
-        suggested_ms = result.payload.get('suggested_timeout', 0)
-        timeout = max(25, min(75, suggested_ms / 1000 * 2 + 8))
+            result = None
+        if _companion_rejected(result) and not watch.reply.done():
+            return 'not_sent', 'The companion rejected the transmission.'
+        timeout = _reply_timeout(result, minimum=CLI_MIN_WAIT, maximum=CLI_MAX_WAIT)
         received, reply = await watch.wait(timeout)
     if not received:
-        return 'no_reply', ''
+        if getattr(result, 'type', None) == EventType.MSG_SENT:
+            return 'no_reply', f'No CLI reply after {timeout:g} s.'
+        return 'no_reply', f'Transmission unconfirmed and no CLI reply after {timeout:g} s.'
     return ('rejected' if ERROR_REPLY.match(reply) else 'accepted'), reply
 
 
-async def _admin_access(bot, contact) -> bool:
-    """The empty login asks the repeater to confirm Baliz's existing ACL entry."""
-    await bot.bot_tx_rate_limiter.wait_for_tx()
-    if not _radio_ready(bot):
-        return False
+async def _admin_access(bot, contact, progress: Callable[[str], None]) -> tuple[str, str]:
+    """Ask the repeater to confirm Baliz's existing ACL entry."""
+    meshcore = bot.meshcore
+    if not _radio_ready(bot) or not callable(getattr(meshcore, 'subscribe', None)):
+        return 'not_sent', 'Radio unavailable.'
+    key = contact['public_key'].lower()
+    reply = asyncio.get_running_loop().create_future()
+
+    def capture(event):
+        payload = getattr(event, 'payload', None)
+        if reply.done() or not isinstance(payload, dict):
+            return
+        prefix = str(payload.get('pubkey_prefix', '')).lower()
+        if prefix in (key[:12], key):
+            reply.set_result(event)
+
+    subscriptions = (
+        meshcore.subscribe(EventType.LOGIN_SUCCESS, capture),
+        meshcore.subscribe(EventType.LOGIN_FAILED, capture),
+    )
     try:
-        login = await asyncio.wait_for(
-            bot.meshcore.commands.send_login_sync(contact['public_key'], '', timeout=30), timeout=45
-        )
-    except (OSError, TimeoutError):
-        return False
-    if getattr(login, 'type', None) != EventType.LOGIN_SUCCESS:
-        return False
-    payload = login.payload
-    return (payload.get('is_admin') is True
-            and str(payload.get('pubkey_prefix', '')).lower() == contact['public_key'][:12])
+        for attempt in range(1, LOGIN_ATTEMPTS + 1):
+            if attempt > 1 and (await asyncio.wait({reply}, timeout=LOGIN_RETRY_DELAY))[0]:
+                break
+            await bot.bot_tx_rate_limiter.wait_for_tx()
+            if reply.done():
+                break
+            if not _radio_ready(bot) or bot.meshcore is not meshcore:
+                return 'not_sent', 'Radio unavailable.'
+            try:
+                result = await asyncio.wait_for(
+                    meshcore.commands.send_login(key, ''), timeout=COMPANION_TIMEOUT
+                )
+            except (OSError, TimeoutError):
+                result = None
+            if reply.done():
+                break
+            if _companion_rejected(result):
+                return 'not_sent', 'The companion rejected the login request.'
+            timeout = _reply_timeout(result, minimum=LOGIN_MIN_WAIT, maximum=LOGIN_MAX_WAIT)
+            progress(f'Attempt {attempt}/{LOGIN_ATTEMPTS} · waiting up to {timeout:g} s')
+            if (await asyncio.wait({reply}, timeout=timeout))[0]:
+                break
+        if not reply.done():
+            return 'access_unconfirmed', f'No login reply after {LOGIN_ATTEMPTS} attempts.'
+        event = reply.result()
+        if event.type == EventType.LOGIN_FAILED:
+            return 'access_denied', 'The repeater refused the login.'
+        if event.payload.get('is_admin') is not True:
+            return 'access_denied', 'The repeater replied without administrator access.'
+        return 'access_confirmed', ''
+    finally:
+        for subscription in subscriptions:
+            subscription.unsubscribe()
+        if not reply.done():
+            reply.cancel()
 
 
 async def run_batch(
@@ -181,11 +241,13 @@ async def run_batch(
             wait = clock_reply_deadline(key) - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
-            if not await _admin_access(bot, contact):
-                log(target, 0, 'access_unconfirmed', reply='Administrator access was not confirmed by the repeater.')
+            status, reply = await _admin_access(
+                bot, contact, lambda text: log(target, 0, 'checking_access', reply=text)
+            )
+            log(target, 0, status, reply=reply)
+            if status != 'access_confirmed':
                 return paused(index)
 
-            log(target, 0, 'access_confirmed')
             seen: set[tuple[int, str]] = set()
             for line, step in enumerate(plan['steps'], start=1):
                 command = step['command']
