@@ -3,7 +3,7 @@
 import asyncio
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
@@ -24,6 +24,7 @@ LOGIN_MIN_WAIT = 45
 LOGIN_MAX_WAIT = 90
 LOGIN_ATTEMPTS = 2
 RETRY_DELAY = 2
+FLOOD_PATH_SETTLE = 3
 CLI_MIN_WAIT = 60
 CLI_MAX_WAIT = 120
 COMPANION_TIMEOUT = 15
@@ -68,9 +69,9 @@ class BatchStop:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
-            self.check()
             if reply is not None and reply.done():
                 return True
+            self.check()
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return False
@@ -215,6 +216,7 @@ def _cli_status(command: str, reply: str) -> str:
 async def _send_cli(
     bot, contact, command, seen, attempts: int, progress: Callable[[int, int, float, str], None],
     *, stop: BatchStop | None = None,
+    refresh_route: Callable[[asyncio.Future], Awaitable[tuple[str, str]]] | None = None,
 ) -> tuple[str, str]:
     stop = stop if stop is not None else BatchStop()
     # Leave a gap between successive CLI frames for firmware with second-based timestamps.
@@ -245,6 +247,16 @@ async def _send_cli(
                 status = 'not_sent' if attempt == 1 else 'no_reply'
                 return status, 'Radio unavailable.'
             recover = route == 'direct' and not recovered_path
+            if recover and refresh_route is not None:
+                status, reason = await refresh_route(watch.reply)
+                if watch.reply.done():
+                    break
+                if status == 'access_denied':
+                    return status, reason
+                # The login already reset the path. The next send can use the
+                # newly learned route, or flood if rediscovery did not work.
+                recovered_path = True
+                recover = False
             result = await _send_frame(
                 bot, meshcore, contact['public_key'],
                 lambda: meshcore.commands.send_cmd(contact, command, dst_type=2),
@@ -274,6 +286,7 @@ async def _send_cli(
 
 async def _admin_access(
     bot, contact, progress: Callable[[int, int, float, str], None], *, stop: BatchStop | None = None,
+    pending_cli_reply: asyncio.Future | None = None,
 ) -> tuple[str, str]:
     """Ask the repeater to confirm Baliz's existing ACL entry."""
     stop = stop if stop is not None else BatchStop()
@@ -284,11 +297,19 @@ async def _admin_access(
     # (status, neighbours, telemetry) share this lock with login.
     request_lock = getattr(meshcore.commands, '_mesh_request_lock', None)
     async with stop.hold(request_lock):
-        return await _admin_exchange(bot, meshcore, contact['public_key'].lower(), progress, stop)
+        return await _admin_exchange(
+            bot, meshcore, contact['public_key'].lower(), progress, stop, pending_cli_reply,
+        )
 
 
-async def _admin_exchange(bot, meshcore, key, progress, stop: BatchStop) -> tuple[str, str]:
+async def _admin_exchange(bot, meshcore, key, progress, stop: BatchStop, pending_cli_reply) -> tuple[str, str]:
     reply = asyncio.get_running_loop().create_future()
+    refreshing = pending_cli_reply is not None
+    attempts = 1 if refreshing else LOGIN_ATTEMPTS
+
+    def cli_resolved(_):
+        if not reply.done():
+            reply.cancel()
 
     def capture(event):
         payload = getattr(event, 'payload', None)
@@ -302,38 +323,50 @@ async def _admin_exchange(bot, meshcore, key, progress, stop: BatchStop) -> tupl
         meshcore.subscribe(EventType.LOGIN_SUCCESS, capture),
         meshcore.subscribe(EventType.LOGIN_FAILED, capture),
     )
+    if refreshing:
+        if pending_cli_reply.done():
+            cli_resolved(pending_cli_reply)
+        else:
+            pending_cli_reply.add_done_callback(cli_resolved)
     try:
         route = ''
         recovered_path = False
-        for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        for attempt in range(1, attempts + 1):
             if await stop.wait(RETRY_DELAY if attempt > 1 else 0, reply):
                 break
             if not _radio_ready(bot) or bot.meshcore is not meshcore:
                 return 'not_sent', 'Radio unavailable.'
-            recover = route == 'direct' and not recovered_path
+            recover = refreshing or (route == 'direct' and not recovered_path)
             result = await _send_frame(
                 bot, meshcore, key, lambda: meshcore.commands.send_login(key, ''),
                 reply, stop, recover_path=recover,
             )
             recovered_path |= recover
+            route = _reply_route(result)
             if reply.done():
                 break
             if _companion_rejected(result):
                 return 'not_sent', 'The companion rejected the login request.'
-            route = _reply_route(result)
             timeout = _reply_timeout(result, minimum=LOGIN_MIN_WAIT, maximum=LOGIN_MAX_WAIT)
-            progress(attempt, LOGIN_ATTEMPTS, timeout, route)
+            progress(attempt, attempts, timeout, route)
             if await stop.wait(timeout, reply):
                 break
-        if not reply.done():
-            return 'access_unconfirmed', f'No login reply after {LOGIN_ATTEMPTS} attempts.'
+        if not reply.done() or reply.cancelled():
+            return 'access_unconfirmed', 'No route refresh reply.' if refreshing else f'No login reply after {attempts} attempts.'
         event = reply.result()
         if event.type == EventType.LOGIN_FAILED:
             return 'access_denied', 'The repeater refused the login.'
         if event.payload.get('is_admin') is not True:
             return 'access_denied', 'The repeater replied without administrator access.'
+        if route == 'flood':
+            # The firmware schedules a reciprocal path packet after the login
+            # reply. Give it a head start before sending the next CLI frame.
+            progress(attempt, attempts, FLOOD_PATH_SETTLE, route)
+            await stop.wait(FLOOD_PATH_SETTLE, pending_cli_reply)
         return 'access_confirmed', ''
     finally:
+        if refreshing:
+            pending_cli_reply.remove_done_callback(cli_resolved)
         for subscription in subscriptions:
             subscription.unsubscribe()
         if not reply.done():
@@ -355,15 +388,32 @@ def skipped_repeater(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def active_targets(plan):
+    return plan['targets'][:1] if plan['phase'] == 'pilot' else plan['targets']
+
+
+def resume_position(plan, result) -> tuple[int, int] | None:
+    """Find the first repeater and command with no terminal confirmation."""
+    latest = {(row['target_key'], row['line']): row['status'] for row in result.get('rows', [])}
+    skipped = {row['target_key'] for row in result.get('skipped', [])}
+    for index, target in enumerate(active_targets(plan)):
+        if target['key'] in skipped:
+            continue
+        for line in range(1, len(plan['steps']) + 1):
+            if latest.get((target['key'], line)) not in SUCCESS:
+                return index, line
+    return None
+
+
 async def run_batch(
     bot, plan, publish: Callable[[dict[str, Any]], None], remote_cli_lock,
     *, clock_reply_deadline: Callable[[str], float], stop: BatchStop,
 ) -> dict[str, Any]:
     """Persist each result, stopping or skipping on the first error per repeater."""
     phase = plan['phase']
-    targets = plan['targets'][:1] if phase == 'pilot' else plan['targets']
+    targets = active_targets(plan)
     result: dict[str, Any] = {
-        'phase': phase, 'state': 'running', 'rows': [],
+        'phase': phase, 'state': 'running', 'rows': list(plan.get('resume_rows', [])),
         'skipped': list(plan.get('skipped', [])),
     }
 
@@ -382,7 +432,7 @@ async def run_batch(
     attempts = plan.get('cli_attempts', 1)
     skip_on_error = phase == 'batch' and plan.get('skip_on_error', False)
 
-    async def run_target(target) -> bool:
+    async def run_target(target, first_line) -> bool:
         stop.check()
         key = target['key']
         log(target, 0, 'checking_access')
@@ -410,12 +460,24 @@ async def run_batch(
                 return False
 
             seen: set[tuple[int, str]] = set()
-            for line, step in enumerate(plan['steps'], start=1):
+            refreshed = False
+
+            async def refresh_route(pending_reply):
+                nonlocal refreshed
+                refreshed = True
+                return await _admin_access(
+                    bot, contact, progress(target, line, 'refreshing_route', command=command),
+                    stop=stop, pending_cli_reply=pending_reply,
+                )
+
+            for line, step in enumerate(plan['steps'][first_line - 1:], start=first_line):
                 command = step['command']
+                stop.check()
                 log(target, line, 'sending', command=command)
                 status, reply = await _send_cli(
                     bot, contact, command, seen, attempts,
                     progress(target, line, 'waiting_cli', command=command), stop=stop,
+                    refresh_route=refresh_route if not refreshed else None,
                 )
                 details = {'command': command, 'reply': reply}
                 if 'readback' in step and (status in SUCCESS or status == 'no_reply'):
@@ -424,6 +486,7 @@ async def run_batch(
                     check_status, check_reply = await _send_cli(
                         bot, contact, step['readback'], seen, attempts,
                         progress(target, line, 'checking', **details), stop=stop,
+                        refresh_route=refresh_route if not refreshed else None,
                     )
                     details.update(check_reply=check_reply)
                     if check_status in SUCCESS:
@@ -438,8 +501,9 @@ async def run_batch(
         return True
 
     try:
-        for index, target in enumerate(targets):
-            if await run_target(target):
+        start_index, first_line = resume_position(plan, result) or (len(targets), 1)
+        for index in range(start_index, len(targets)):
+            if await run_target(targets[index], first_line if index == start_index else 1):
                 continue
             if not skip_on_error:
                 result.update(state='paused', next_index=index + 1)
@@ -447,7 +511,6 @@ async def run_batch(
                 return result
             result['skipped'].append(skipped_repeater(result['rows'][-1]))
             publish(result)
-        stop.check()
     except BatchStopped:
         result['state'] = 'stopped'
         return result

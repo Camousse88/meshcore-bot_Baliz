@@ -28,6 +28,7 @@
         access_confirmed: 'Admin access confirmed',
         access_unconfirmed: 'Admin access unconfirmed',
         access_denied: 'Admin access denied',
+        refreshing_route: 'Refreshing return path',
         sending: 'Sending',
         waiting_cli: 'Waiting for CLI reply',
         checking: 'Checking readback',
@@ -43,7 +44,7 @@
         check_no_reply: 'No readback reply',
     };
     const success = new Set(['accepted', 'verified', 'already_absent']);
-    const working = new Set(['checking_access', 'access_confirmed', 'sending', 'waiting_cli', 'checking']);
+    const working = new Set(['checking_access', 'access_confirmed', 'sending', 'waiting_cli', 'checking', 'refreshing_route']);
 
     function showError(message) {
         error.textContent = message;
@@ -186,7 +187,9 @@
 
     function groupRepeaters(job) {
         const groups = new Map(job.repeaters.map(({ key, name }) => [key, { key, name, rows: new Map() }]));
-        for (const row of job.result.rows || []) {
+        const rows = job.result.rows || [];
+        const activeKey = job.status === 'processing' && job.result.state === 'running' ? rows.at(-1)?.target_key : null;
+        for (const row of rows) {
             const group = groups.get(row.target_key);
             if (!group) continue;
             group.rows.set(row.line, row);
@@ -202,7 +205,9 @@
             if (group.skipped) group.state = 'skipped';
             else if (last?.line === job.step_count && success.has(last.status)) group.state = 'done';
             else if (!last) group.state = running || job.result.state === 'paused' ? 'queued' : 'unprocessed';
-            else if (working.has(last.status) || success.has(last.status)) group.state = running ? 'working' : 'incomplete';
+            else if (working.has(last.status) || success.has(last.status)) {
+                group.state = group.key === activeKey ? 'working' : 'incomplete';
+            }
             else group.state = 'failed';
         }
         return [...groups.values()];
@@ -308,12 +313,17 @@
             skip: 'Skip this repeater and continue',
             run: 'Run remaining repeaters',
             retry: 'Retry failed repeaters (' + skipped.length + ')',
+            resume: 'Resume batch',
         };
         byId('batch-actions').classList.toggle('d-none', !action);
         next.textContent = actions[action] || '';
         const note = byId('batch-action-note');
-        note.classList.toggle('d-none', action !== 'retry');
-        note.textContent = action === 'retry' ? 'Runs the original commands again on these repeaters.' : '';
+        const notes = {
+            retry: 'Runs the original commands again on these repeaters.',
+            resume: job.resume && `Starts at ${job.resume.target} · Command ${job.resume.line}. An unconfirmed command may be sent again.`,
+        };
+        note.textContent = notes[action] || '';
+        note.classList.toggle('d-none', !note.textContent);
 
         const groups = groupRepeaters(job);
         const completed = groups.filter(({ state }) => state === 'done').length;

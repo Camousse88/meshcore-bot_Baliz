@@ -5,7 +5,15 @@ import time
 
 from flask import Blueprint, abort, jsonify, render_template, request, session
 
-from ..batch_commands import MAX_TARGETS, OPERATION, make_plan, repeater_targets, skipped_repeater
+from ..batch_commands import (
+    MAX_TARGETS,
+    OPERATION,
+    active_targets,
+    make_plan,
+    repeater_targets,
+    resume_position,
+    skipped_repeater,
+)
 
 API = '/api/admin/batch-commands'
 
@@ -96,7 +104,9 @@ def register_batch_commands(viewer):
         plan = json.loads(raw_plan)
         result = json.loads(raw_result) if raw_result else {}
         result.setdefault('skipped', plan.get('skipped', []))
+        result.setdefault('rows', plan.get('resume_rows', []))
         continuation = None
+        resume = None
         if job_status == 'completed' and not child:
             if result.get('state') == 'pilot_passed':
                 continuation = 'run'
@@ -105,11 +115,17 @@ def register_batch_commands(viewer):
                 continuation = 'skip'
             elif result.get('state') == 'finished_with_skips' and result['skipped']:
                 continuation = 'retry'
+            elif result.get('state') == 'stopped':
+                position = resume_position(plan, result)
+                if position is not None:
+                    index, line = position
+                    continuation = 'resume'
+                    resume = {'target': active_targets(plan)[index]['name'], 'line': line}
         return jsonify(
             id=job_id, status=job_status, created_at=created, phase=plan['phase'], server_time=time.time(),
             result=result, error=error, continuation=continuation, next_job=child[0] if child else None,
             targets=[target['name'] for target in plan['targets']],
-            repeaters=plan['targets'][:1] if plan['phase'] == 'pilot' else plan['targets'],
+            repeaters=active_targets(plan), resume=resume,
             step_count=len(plan['steps']), stop_requested=bool(plan.get('stop_requested')),
         )
 
@@ -128,7 +144,7 @@ def register_batch_commands(viewer):
                              (json.dumps(plan), job_id))
                 if status == 'pending':
                     # A queued job cannot be claimed once this transaction commits.
-                    result = {'phase': plan['phase'], 'state': 'stopped', 'rows': [],
+                    result = {'phase': plan['phase'], 'state': 'stopped', 'rows': plan.get('resume_rows', []),
                               'skipped': plan.get('skipped', [])}
                     conn.execute(
                         """UPDATE channel_operations SET status = 'completed', result_data = ?,
@@ -161,6 +177,9 @@ def register_batch_commands(viewer):
             if existing:
                 return jsonify(id=existing[0]), 200
             plan, result = json.loads(row[3]), json.loads(row[4])
+            phase = 'batch'
+            plan.pop('stop_requested', None)
+            plan.pop('resume_rows', None)
             if (action == 'run' and plan['phase'] == 'pilot' and result.get('state') == 'pilot_passed'):
                 targets = plan['targets'][1:]
             elif action == 'skip' and plan['phase'] == 'batch' and result.get('state') == 'paused':
@@ -174,11 +193,26 @@ def register_batch_commands(viewer):
                     for entry in result.get('skipped', [])
                 ]
                 plan.pop('skipped', None)
+            elif action == 'resume' and result.get('state') == 'stopped' and (
+                position := resume_position(plan, result)
+            ) is not None:
+                index, line = position
+                key = active_targets(plan)[index]['key']
+                latest = {(entry['target_key'], entry['line']): entry for entry in result.get('rows', [])}
+                # Keep the confirmed prefix of the current repeater. The
+                # interrupted exchange remains in the stopped run's journal.
+                plan['resume_rows'] = [
+                    entry for (target_key, number), entry in latest.items()
+                    if target_key != key or 0 < number < line
+                ]
+                plan['skipped'] = result.get('skipped', [])
+                targets = plan['targets']
+                phase = plan['phase']
             else:
                 return jsonify({'error': 'This batch cannot be continued.'}), 409
             if not targets:
                 return jsonify({'error': 'There are no remaining repeaters.'}), 409
-            plan.update(phase='batch', targets=targets, previous_job=job_id)
+            plan.update(phase=phase, targets=targets, previous_job=job_id)
             try:
                 new_id = _queue(conn, plan)
             except ValueError as exc:
