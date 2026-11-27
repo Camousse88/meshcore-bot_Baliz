@@ -150,6 +150,10 @@ async def answer_network(dispatcher, decision, message):
                 context="Conditions HF globales HamQSL uniquement. d=jour, n=nuit; bandes en mètres. Aucune prévision tropo locale ni mesure à 869 MHz. Indique HF dans la réponse.",
             )
         budget=dispatcher.owner.get_max_message_length(message)
+        if op == 'summary' and decision.reason == 'shortcut':
+            from .response import split_reply
+
+            return split_reply(source, budget, max_pages=1)[0]
         if len(source.encode('utf-8')) > budget:
             separator='\n' if '\n' in source else ', '
             parts=source.split(separator)

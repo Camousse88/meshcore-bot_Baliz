@@ -452,6 +452,26 @@ async def test_path_question_preserves_three_numbered_pages(command_mock_bot):
     commands["llm"].service.rephrase_tool_result.assert_not_awaited()
 
 
+async def test_baliz_network_shortcut_uses_local_summary_without_model(command_mock_bot):
+    commands, sent = setup_bot(command_mock_bot)
+    ask = commands['ask']
+    ask.dispatcher.semantic_router.enabled = False
+    rephrase = commands['llm'].service.rephrase_tool_result = AsyncMock()
+    with sqlite3.connect(':memory:') as conn:
+        conn.execute('CREATE TABLE complete_contact_tracking (public_key TEXT, last_heard TEXT, role TEXT)')
+        conn.execute("INSERT INTO complete_contact_tracking VALUES ('repeater', datetime('now','localtime'), 'repeater')")
+
+        @contextmanager
+        def connection():
+            yield conn
+
+        command_mock_bot.db_manager.connection = connection
+        assert await ask.execute(mock_message(content='Baliz réseau'))
+    assert len(sent) == 1
+    assert sent[0][1].startswith('Vu par Baliz : 1 nœuds connus. Sur 24 h : 1 entendus, dont 1 relais')
+    rephrase.assert_not_awaited()
+
+
 async def test_path_adapter_explains_missing_message_path(command_mock_bot):
     commands, sent = setup_bot(command_mock_bot)
     commands["path"].execute = AsyncMock(return_value=True)

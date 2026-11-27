@@ -225,6 +225,11 @@ class SemanticRouter:
         return None
 
     async def decide(self, question, enabled_routes, bbs_context=None):
+        if not bbs_context:
+            from .catalog import shortcut_plan
+
+            if (shortcut := shortcut_plan(question, enabled_routes)) is not None:
+                return shortcut
         if not (bbs_context and bbs_context['awaiting'] == 'text'):
             if 'mesh' in enabled_routes and requests_repeater_geography(question):
                 return Decision(Route.MESH, question, 'geographic_repeater_count', 'repeater_geography')

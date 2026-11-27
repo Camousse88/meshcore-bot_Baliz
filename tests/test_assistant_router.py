@@ -1,6 +1,7 @@
 """Routing contracts, independently of radio, database and language model."""
 import pytest
 
+from modules.assistant.catalog import shortcut_plan
 from modules.assistant.response import split_reply
 from modules.assistant.router import AssistantRouter, Route
 
@@ -36,6 +37,25 @@ def test_route_contract(question, route, reason):
 
 def test_unknown_command_is_not_executable():
     assert AssistantRouter().decide("advert flood").route is Route.WIKI
+
+
+@pytest.mark.parametrize(('question', 'route', 'operation', 'args'), [
+    ('Réseau', Route.MESH, 'summary', {}),
+    ('path', Route.PATH, 'message', {}),
+    ('chemin ?', Route.PATH, 'message', {}),
+    ('Météo demain à Saint-Brieuc', Route.WEATHER, 'forecast', {'location': 'Saint-Brieuc', 'period': 'tomorrow'}),
+    ('meteo plestin les greves', Route.WEATHER, 'forecast', {'location': 'plestin les greves', 'period': 'today'}),
+])
+def test_explicit_radio_shortcuts(question, route, operation, args):
+    decision = shortcut_plan(question, {route.value})
+    assert decision is not None and (decision.route, decision.operation, decision.args) == (route, operation, args)
+    assert shortcut_plan(question, set()) is None
+
+
+@pytest.mark.parametrize('question', ['météo quel fournisseur', 'météo ce week-end', 'météo il va pleuvoir',
+                                      'quel chemin pour atteindre Brest', 'configuration du réseau'])
+def test_radio_shortcuts_leave_other_questions_to_semantic_router(question):
+    assert shortcut_plan(question, {'mesh', 'path', 'weather'}) is None
 
 
 @pytest.mark.parametrize("question", [

@@ -171,6 +171,30 @@ def _location_from_short_forecast(question: str) -> str:
     return " ".join(place.split())
 
 
+def shortcut_plan(question: str, enabled: set[str]) -> Decision | None:
+    """Run unambiguous radio command forms without a model round trip."""
+    text = normalize(question).strip(' ?!.')
+    if 'path' in enabled and text in {'path', 'chemin'}:
+        return Decision(Route.PATH, question, 'shortcut', 'message')
+    if 'mesh' in enabled and text in {'reseau', 'etat du reseau', 'resume du reseau'}:
+        return Decision(Route.MESH, question, 'shortcut', 'summary')
+    if 'weather' not in enabled:
+        return None
+    if not re.fullmatch(r"meteo(?: [a-z]+(?:['-][a-z]+)*(?: [a-z]+(?:['-][a-z]+)*){0,6})?", text):
+        return None
+    location = _location_from_short_forecast(question)
+    if re.search(
+        r"\b(?:source|fournisseurs?|fournit|donnees|api|modeles?|alertes?|vigilance|pluie|"
+        r"vent|temperature|semaine|week-end|comment|quel(?:le|s|les)?|quoi|pourquoi|qui|tu|il)\b",
+        normalize(location),
+    ):
+        return None
+    if not location and text not in {'meteo', 'meteo ici', 'meteo demain', 'meteo aujourd\'hui', 'meteo de demain'}:
+        return None
+    period = 'tomorrow' if re.search(r'\bdemain\b', text) else 'today'
+    return Decision(Route.WEATHER, question, 'shortcut', 'forecast', {'location': location, 'period': period})
+
+
 def parse_plan(text, question, enabled):
     value = json.loads(text)
     if not isinstance(value, dict) or set(value) != {'route', 'operation', 'args'}:

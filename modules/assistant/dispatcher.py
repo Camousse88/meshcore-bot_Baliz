@@ -102,7 +102,9 @@ class AssistantDispatcher:
             if decision.operation == 'provider':
                 from .provenance import answer_source
                 return answer_source(self, 'weather', message, function='weather.provider')
-            return await self._weather_tool(decision.question, message, decision.args)
+            return await self._weather_tool(
+                decision.question, message, decision.args, rephrase=decision.reason != 'shortcut',
+            )
         if route is Route.MESH:
             from .network_tools import answer_network
             return await answer_network(self, decision, message)
@@ -402,7 +404,9 @@ class AssistantDispatcher:
                 answer = candidate
         return answer + "." if answer else "Prévision trop longue pour un message. Précise température, vent ou pluie."
 
-    async def _weather_tool(self, question: str, message: MeshMessage, args: dict | None = None) -> str:
+    async def _weather_tool(
+        self, question: str, message: MeshMessage, args: dict | None = None, *, rephrase: bool = True,
+    ) -> str:
         """Invoke wx as an internal ASK capability, even when direct wx is hidden."""
         from ..commands.wx_command import WxCommand
 
@@ -445,7 +449,7 @@ class AssistantDispatcher:
         # to the original forecast.
         source_location = self._weather_source_location(raw_answer)
         llm = self._command("llm")
-        if self._allowed(llm, message, service=True):
+        if rephrase and self._allowed(llm, message, service=True):
             provider = getattr(command, "delegate_command", None)
             wind_unit = getattr(provider, "wind_speed_unit", "")
             wind_label = wind_unit or "l'unité indiquée par la source"

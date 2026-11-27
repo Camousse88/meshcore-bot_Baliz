@@ -82,6 +82,23 @@ def test_short_forecast_recovery_preserves_place_and_period(question, period, lo
 
 
 @pytest.mark.asyncio
+async def test_baliz_short_forecast_keeps_plestin_without_model(command_mock_bot):
+    commands, sent = setup_bot(command_mock_bot)
+    router = commands['ask'].dispatcher.semantic_router
+    router.enabled = False
+    rephrase = commands['llm'].service.rephrase_tool_result = AsyncMock()
+
+    async def execute(message):
+        assert message.content == 'wx plestin les greves'
+        await commands['wx'].send_response(message, "Plestin-les-Grèves, FR: Aujourd'hui: Couvert 10°C H:11°C L:6°C")
+
+    commands['wx'].execute = AsyncMock(side_effect=execute)
+    assert await commands['ask'].execute(mock_message(content='Baliz meteo plestin les greves'))
+    assert len(sent) == 1 and sent[0][1].startswith('Plestin-les-Grèves')
+    rephrase.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_accepts_correct_city_in_a_natural_sentence(command_mock_bot):
     prose = "Aujourd'hui à Combrit, ciel couvert, 13°C, de 6 à 13°C."
     answer, _, _ = await weather_reply(
