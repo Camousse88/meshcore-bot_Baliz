@@ -11,14 +11,17 @@
     const history = byId('batch-history');
     const start = byId('batch-start');
     const next = byId('batch-continue');
+    const stop = byId('batch-stop');
     const error = byId('batch-error');
     let current = null;
     let timer;
+    let pollVersion = 0;
     let posting = false;
     let running = false;
     let action = null;
     let historyHasActive = false;
     let countdown = null;
+    let stopping = false;
 
     const labels = {
         checking_access: 'Checking access',
@@ -30,6 +33,7 @@
         checking: 'Checking readback',
         accepted: 'Reply received',
         verified: 'Verified',
+        already_absent: 'Region already absent',
         rejected: 'Rejected by repeater',
         not_sent: 'Not sent',
         no_reply: 'No reply',
@@ -38,7 +42,7 @@
         check_rejected: 'Readback rejected',
         check_no_reply: 'No readback reply',
     };
-    const success = new Set(['accepted', 'verified']);
+    const success = new Set(['accepted', 'verified', 'already_absent']);
     const working = new Set(['checking_access', 'access_confirmed', 'sending', 'waiting_cli', 'checking']);
 
     function showError(message) {
@@ -286,10 +290,16 @@
             failed: 'Failed',
             pilot_passed: 'Pilot complete',
             paused: 'Paused',
+            stopped: 'Stopped',
+            stopping: 'Stopping…',
             finished: 'Finished',
             finished_with_skips: 'Finished with skipped repeaters',
         };
-        const state = job.status === 'completed' ? job.result.state : job.status;
+        stopping = running && Boolean(job.stop_requested || stopping);
+        const state = stopping ? 'stopping' : (job.status === 'completed' ? job.result.state : job.status);
+        stop.classList.toggle('d-none', !running);
+        stop.disabled = stopping;
+        stop.textContent = stopping ? 'Stopping…' : 'Stop';
         byId('batch-status').textContent = `${phase} #${job.id} · ${states[state] || state}`;
         if (job.error) showError(job.error);
         action = job.continuation;
@@ -324,14 +334,15 @@
         bar.style.width = pct + '%';
         bar.setAttribute('aria-valuenow', pct);
         const activeLine = byId('batch-active');
-        activeLine.classList.toggle('d-none', !active);
+        activeLine.classList.toggle('d-none', !active || stopping);
         activeLine.replaceChildren();
         countdown = null;
-        if (active) {
+        if (active && !stopping) {
             const last = active.last;
             const step = last.line ? 'Command ' + last.line + ' / ' + job.step_count : 'Admin access';
             activeLine.append(textNode('strong', active.name + ' · ' + step));
             activeLine.append(textNode('span', ' · ' + (labels[last.status] || last.status)));
+            if (last.route) activeLine.append(textNode('span', ' · ' + (last.route === 'flood' ? 'Flood' : 'Direct')));
             if (Number.isFinite(last.wait_until) && Number.isFinite(job.server_time)) {
                 const element = textNode('span', '', 'ms-2 text-muted text-nowrap');
                 activeLine.append(element);
@@ -354,15 +365,16 @@
     async function poll(id) {
         clearTimeout(timer);
         if (!id) return;
+        const version = ++pollVersion;
         try {
             const job = await request(api + '/' + id);
-            if (current !== id) return;
+            if (current !== id || version !== pollVersion) return;
             display(job);
             if (!running) await refreshHistory();
         } catch (err) {
-            if (current === id) showError(err.message);
+            if (current === id && version === pollVersion) showError(err.message);
         }
-        if (current === id && running) timer = setTimeout(() => poll(id), 2000);
+        if (current === id && version === pollVersion && running) timer = setTimeout(() => poll(id), 2000);
     }
 
     function open(id) {
@@ -370,6 +382,8 @@
         running = Boolean(current);
         action = null;
         countdown = null;
+        stopping = false;
+        stop.classList.add('d-none');
         for (const id of ['batch-summary', 'batch-log', 'batch-skipped', 'batch-actions']) {
             byId(id).classList.add('d-none');
         }
@@ -426,6 +440,24 @@
         });
     });
 
+    stop.addEventListener('click', async () => {
+        if (!current || !running || stopping) return;
+        const id = current;
+        stopping = true;
+        countdown = null;
+        stop.disabled = true;
+        stop.textContent = 'Stopping…';
+        byId('batch-active').classList.add('d-none');
+        try {
+            await request(api + '/' + id + '/stop', {});
+        } catch (err) {
+            if (current === id) {
+                stopping = false;
+                showError(err.message);
+            }
+        }
+        if (current === id) poll(id);
+    });
     next.addEventListener('click', () => {
         if (current && action) submit(api + '/' + current + '/continue', { action });
     });

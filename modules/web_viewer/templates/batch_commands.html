@@ -9,10 +9,13 @@
     <section class="card mb-3" aria-labelledby="batch-run-title">
         <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
             <span id="batch-run-title" class="fw-semibold">Run log</span>
-            <label class="visually-hidden" for="batch-history">Recent runs</label>
-            <select id="batch-history" class="form-select form-select-sm w-auto">
-                <option value="">Recent runs</option>
-            </select>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                <label class="visually-hidden" for="batch-history">Recent runs</label>
+                <select id="batch-history" class="form-select form-select-sm w-auto">
+                    <option value="">Recent runs</option>
+                </select>
+                <button type="button" id="batch-stop" class="btn btn-sm btn-outline-danger d-none">Stop</button>
+            </div>
         </div>
         <div class="card-body py-3">
             <p id="batch-status" class="fw-semibold mb-0" aria-live="polite">Select a recent run or start a new one.</p>

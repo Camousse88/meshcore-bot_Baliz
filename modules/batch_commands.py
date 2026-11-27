@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 from collections.abc import Callable
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
 from meshcore import EventType
@@ -17,8 +18,8 @@ OPERATION = 'repeater_batch_commands'
 MAX_TARGETS = 100
 MAX_COMMANDS = 30
 FULL_KEY = re.compile(r'[0-9a-f]{64}')
-ERROR_REPLY = re.compile(r'^(?:err\b|error\b|unknown (?:cmd|command)\b|invalid\b|usage\b|denied\b)', re.I)
-SUCCESS = {'accepted', 'verified'}
+ERROR_REPLY = re.compile(r'^\(?\s*(?:err\b|error\b|unknown (?:cmd|command)\b|invalid\b|usage\b|denied\b)', re.I)
+SUCCESS = {'accepted', 'verified', 'already_absent'}
 LOGIN_MIN_WAIT = 45
 LOGIN_MAX_WAIT = 90
 LOGIN_ATTEMPTS = 2
@@ -26,6 +27,58 @@ RETRY_DELAY = 2
 CLI_MIN_WAIT = 60
 CLI_MAX_WAIT = 120
 COMPANION_TIMEOUT = 15
+
+
+class BatchStopped(Exception):
+    """The operator requested an end to further transmissions."""
+
+
+class BatchStop:
+    def __init__(self, requested: Callable[[], bool] | None = None):
+        self.requested = requested
+
+    def check(self) -> None:
+        if self.requested is not None and self.requested():
+            raise BatchStopped
+
+    @asynccontextmanager
+    async def hold(self, lock: asyncio.Lock | None):
+        self.check()
+        if lock is None:
+            yield
+            return
+        if self.requested is None:
+            async with lock:
+                yield
+            return
+        while True:
+            self.check()
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=1)
+                break
+            except TimeoutError:
+                continue
+        try:
+            self.check()
+            yield
+        finally:
+            lock.release()
+
+    async def wait(self, timeout: float, reply: asyncio.Future | None = None) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            self.check()
+            if reply is not None and reply.done():
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            interval = min(1.0, remaining) if self.requested is not None else remaining
+            if reply is None:
+                await asyncio.sleep(interval)
+            else:
+                await asyncio.wait({reply}, timeout=interval)
 
 
 def repeater_targets(conn) -> list[dict[str, Any]]:
@@ -122,11 +175,50 @@ def _companion_rejected(result) -> bool:
             and (getattr(result, 'payload', None) or {}).get('reason') != 'no_event_received')
 
 
+def _reply_route(result) -> str:
+    if getattr(result, 'type', None) == EventType.MSG_SENT:
+        return {0: 'direct', 1: 'flood'}.get(result.payload.get('type'), '')
+    return ''
+
+
+async def _send_frame(bot, meshcore, key, send, reply, stop: BatchStop, *, recover_path: bool):
+    """Keep a path reset and its next frame together, never lock during the reply wait."""
+    await bot.bot_tx_rate_limiter.wait_for_tx()
+    radio_session = getattr(bot, 'radio_session', None)
+    async with radio_session() if callable(radio_session) else nullcontext():
+        stop.check()
+        if reply.done() or not _radio_ready(bot) or bot.meshcore is not meshcore:
+            return None
+        reset_path = getattr(meshcore.commands, 'reset_path', None)
+        if recover_path and callable(reset_path):
+            try:
+                await asyncio.wait_for(reset_path(key), timeout=COMPANION_TIMEOUT)
+            except (OSError, TimeoutError):
+                pass  # Still allow the scheduled retry on the original route.
+        stop.check()
+        if reply.done():
+            return None
+        try:
+            return await asyncio.wait_for(send(), timeout=COMPANION_TIMEOUT)
+        except (OSError, TimeoutError):
+            return None
+
+
+def _cli_status(command: str, reply: str) -> str:
+    parts = command.split()
+    if (len(parts) == 3 and parts[:2] == ['region', 'remove']
+            and reply.casefold() == 'err - not found'):
+        return 'already_absent'
+    return 'rejected' if ERROR_REPLY.match(reply) else 'accepted'
+
+
 async def _send_cli(
-    bot, contact, command, seen, attempts: int, progress: Callable[[int, int, float], None],
+    bot, contact, command, seen, attempts: int, progress: Callable[[int, int, float, str], None],
+    *, stop: BatchStop | None = None,
 ) -> tuple[str, str]:
+    stop = stop if stop is not None else BatchStop()
     # Leave a gap between successive CLI frames for firmware with second-based timestamps.
-    await asyncio.sleep(1.1)
+    await stop.wait(1.1)
     meshcore = bot.meshcore
     if not _radio_ready(bot):
         return 'not_sent', 'Radio unavailable.'
@@ -143,52 +235,59 @@ async def _send_cli(
     with ClockReplyWatch(bot, contact['public_key'], accept=is_new_cli_reply) as watch:
         if watch.subscription is None:
             return 'not_sent', 'CLI reply capture unavailable.'
-        received = False
-        reply = ''
         companion_accepted = False
+        route = ''
+        recovered_path = False
         for attempt in range(1, attempts + 1):
-            if attempt > 1:
-                received, reply = await watch.wait(RETRY_DELAY)
-                if received:
-                    break
-            await bot.bot_tx_rate_limiter.wait_for_tx()
-            received, reply = await watch.wait(0)
-            if received:
+            if await stop.wait(RETRY_DELAY if attempt > 1 else 0, watch.reply):
                 break
             if not _radio_ready(bot) or bot.meshcore is not meshcore:
                 status = 'not_sent' if attempt == 1 else 'no_reply'
                 return status, 'Radio unavailable.'
-            try:
-                result = await asyncio.wait_for(
-                    meshcore.commands.send_cmd(contact, command, dst_type=2), timeout=COMPANION_TIMEOUT
-                )
-            except (OSError, TimeoutError):
-                result = None
-            if _companion_rejected(result) and not watch.reply.done():
+            recover = route == 'direct' and not recovered_path
+            result = await _send_frame(
+                bot, meshcore, contact['public_key'],
+                lambda: meshcore.commands.send_cmd(contact, command, dst_type=2),
+                watch.reply, stop, recover_path=recover,
+            )
+            recovered_path |= recover
+            if watch.reply.done():
+                break
+            if _companion_rejected(result):
                 if attempt == 1:
                     return 'not_sent', 'The companion rejected the transmission.'
-                return 'no_reply', 'No reply to the first attempt. The companion rejected the retry.'
-            companion_accepted = companion_accepted or getattr(result, 'type', None) == EventType.MSG_SENT
+                return 'no_reply', 'No response to an earlier transmission. The companion rejected the retry.'
+            companion_accepted |= getattr(result, 'type', None) == EventType.MSG_SENT
+            route = _reply_route(result)
             timeout = _reply_timeout(result, minimum=CLI_MIN_WAIT, maximum=CLI_MAX_WAIT)
-            if not watch.reply.done():
-                progress(attempt, attempts, timeout)
-            received, reply = await watch.wait(timeout)
-            if received:
+            progress(attempt, attempts, timeout, route)
+            if await stop.wait(timeout, watch.reply):
                 break
-    if not received:
-        message = f'No CLI reply after {attempts} ' + ('attempt.' if attempts == 1 else 'attempts.')
-        if not companion_accepted:
-            message = 'Transmission unconfirmed. ' + message
-        return 'no_reply', message
-    return ('rejected' if ERROR_REPLY.match(reply) else 'accepted'), reply
+        if watch.reply.done():
+            reply = watch.reply.result()
+            return _cli_status(command, reply), reply
+    message = f'No CLI reply after {attempts} ' + ('attempt.' if attempts == 1 else 'attempts.')
+    if not companion_accepted:
+        message = 'Transmission unconfirmed. ' + message
+    return 'no_reply', message
 
 
-async def _admin_access(bot, contact, progress: Callable[[int, int, float], None]) -> tuple[str, str]:
+async def _admin_access(
+    bot, contact, progress: Callable[[int, int, float, str], None], *, stop: BatchStop | None = None,
+) -> tuple[str, str]:
     """Ask the repeater to confirm Baliz's existing ACL entry."""
+    stop = stop if stop is not None else BatchStop()
     meshcore = bot.meshcore
     if not _radio_ready(bot) or not callable(getattr(meshcore, 'subscribe', None)):
         return 'not_sent', 'Radio unavailable.'
-    key = contact['public_key'].lower()
+    # The companion has one pending login/request slot. Other SDK exchanges
+    # (status, neighbours, telemetry) share this lock with login.
+    request_lock = getattr(meshcore.commands, '_mesh_request_lock', None)
+    async with stop.hold(request_lock):
+        return await _admin_exchange(bot, meshcore, contact['public_key'].lower(), progress, stop)
+
+
+async def _admin_exchange(bot, meshcore, key, progress, stop: BatchStop) -> tuple[str, str]:
     reply = asyncio.get_running_loop().create_future()
 
     def capture(event):
@@ -204,27 +303,27 @@ async def _admin_access(bot, contact, progress: Callable[[int, int, float], None
         meshcore.subscribe(EventType.LOGIN_FAILED, capture),
     )
     try:
+        route = ''
+        recovered_path = False
         for attempt in range(1, LOGIN_ATTEMPTS + 1):
-            if attempt > 1 and (await asyncio.wait({reply}, timeout=RETRY_DELAY))[0]:
-                break
-            await bot.bot_tx_rate_limiter.wait_for_tx()
-            if reply.done():
+            if await stop.wait(RETRY_DELAY if attempt > 1 else 0, reply):
                 break
             if not _radio_ready(bot) or bot.meshcore is not meshcore:
                 return 'not_sent', 'Radio unavailable.'
-            try:
-                result = await asyncio.wait_for(
-                    meshcore.commands.send_login(key, ''), timeout=COMPANION_TIMEOUT
-                )
-            except (OSError, TimeoutError):
-                result = None
+            recover = route == 'direct' and not recovered_path
+            result = await _send_frame(
+                bot, meshcore, key, lambda: meshcore.commands.send_login(key, ''),
+                reply, stop, recover_path=recover,
+            )
+            recovered_path |= recover
             if reply.done():
                 break
             if _companion_rejected(result):
                 return 'not_sent', 'The companion rejected the login request.'
+            route = _reply_route(result)
             timeout = _reply_timeout(result, minimum=LOGIN_MIN_WAIT, maximum=LOGIN_MAX_WAIT)
-            progress(attempt, LOGIN_ATTEMPTS, timeout)
-            if (await asyncio.wait({reply}, timeout=timeout))[0]:
+            progress(attempt, LOGIN_ATTEMPTS, timeout, route)
+            if await stop.wait(timeout, reply):
                 break
         if not reply.done():
             return 'access_unconfirmed', f'No login reply after {LOGIN_ATTEMPTS} attempts.'
@@ -258,7 +357,7 @@ def skipped_repeater(row: dict[str, Any]) -> dict[str, Any]:
 
 async def run_batch(
     bot, plan, publish: Callable[[dict[str, Any]], None], remote_cli_lock,
-    *, clock_reply_deadline: Callable[[str], float],
+    *, clock_reply_deadline: Callable[[str], float], stop: BatchStop,
 ) -> dict[str, Any]:
     """Persist each result, stopping or skipping on the first error per repeater."""
     phase = plan['phase']
@@ -273,9 +372,9 @@ async def run_batch(
         publish(result)
 
     def progress(target, line, status, **details):
-        def record(attempt, attempts, seconds):
+        def record(attempt, attempts, seconds, route):
             log(target, line, status, attempt=attempt, attempts=attempts, wait_seconds=seconds,
-                wait_until=time.time() + seconds, **details)
+                wait_until=time.time() + seconds, route=route, **details)
         return record
 
     resolver = bot.command_manager.dm_contacts
@@ -284,12 +383,13 @@ async def run_batch(
     skip_on_error = phase == 'batch' and plan.get('skip_on_error', False)
 
     async def run_target(target) -> bool:
+        stop.check()
         key = target['key']
         log(target, 0, 'checking_access')
         if not _radio_ready(bot):
             log(target, 0, 'not_sent', reply='Radio unavailable.')
             return False
-        async with remote_cli_lock, resolver.use(key) as resolved:
+        async with stop.hold(remote_cli_lock), resolver.use(key) as resolved:
             contact = resolved.contact
             if not contact or contact.get('type') != 2 or str(contact.get('public_key', '')).lower() != key:
                 log(target, 0, 'not_sent', reply='Repeater contact unavailable.')
@@ -301,9 +401,9 @@ async def run_batch(
             # expire before sending commands to the same repeater.
             wait = clock_reply_deadline(key) - time.monotonic()
             if wait > 0:
-                await asyncio.sleep(wait)
+                await stop.wait(wait)
             status, reply = await _admin_access(
-                bot, contact, progress(target, 0, 'checking_access')
+                bot, contact, progress(target, 0, 'checking_access'), stop=stop
             )
             log(target, 0, status, reply=reply)
             if status != 'access_confirmed':
@@ -315,18 +415,18 @@ async def run_batch(
                 log(target, line, 'sending', command=command)
                 status, reply = await _send_cli(
                     bot, contact, command, seen, attempts,
-                    progress(target, line, 'waiting_cli', command=command),
+                    progress(target, line, 'waiting_cli', command=command), stop=stop,
                 )
                 details = {'command': command, 'reply': reply}
-                if 'readback' in step and status in {'accepted', 'no_reply'}:
+                if 'readback' in step and (status in SUCCESS or status == 'no_reply'):
                     details.update(readback=step['readback'], expected=step['expected'])
                     log(target, line, 'checking', **details)
                     check_status, check_reply = await _send_cli(
                         bot, contact, step['readback'], seen, attempts,
-                        progress(target, line, 'checking', **details),
+                        progress(target, line, 'checking', **details), stop=stop,
                     )
                     details.update(check_reply=check_reply)
-                    if check_status == 'accepted':
+                    if check_status in SUCCESS:
                         lines = [part.strip() for part in check_reply.splitlines()]
                         status = 'verified' if step['expected'] in lines else 'mismatch'
                     else:
@@ -337,15 +437,20 @@ async def run_batch(
 
         return True
 
-    for index, target in enumerate(targets):
-        if await run_target(target):
-            continue
-        if not skip_on_error:
-            result.update(state='paused', next_index=index + 1)
+    try:
+        for index, target in enumerate(targets):
+            if await run_target(target):
+                continue
+            if not skip_on_error:
+                result.update(state='paused', next_index=index + 1)
+                publish(result)
+                return result
+            result['skipped'].append(skipped_repeater(result['rows'][-1]))
             publish(result)
-            return result
-        result['skipped'].append(skipped_repeater(result['rows'][-1]))
-        publish(result)
+        stop.check()
+    except BatchStopped:
+        result['state'] = 'stopped'
+        return result
 
     if phase == 'pilot' and len(plan['targets']) > 1:
         result['state'] = 'pilot_passed'

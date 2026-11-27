@@ -110,8 +110,37 @@ def register_batch_commands(viewer):
             result=result, error=error, continuation=continuation, next_job=child[0] if child else None,
             targets=[target['name'] for target in plan['targets']],
             repeaters=plan['targets'][:1] if plan['phase'] == 'pilot' else plan['targets'],
-            step_count=len(plan['steps']),
+            step_count=len(plan['steps']), stop_requested=bool(plan.get('stop_requested')),
         )
+
+    @blueprint.post(API + '/<int:job_id>/stop')
+    def stop(job_id):
+        with viewer.db_manager.connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = _job(conn, job_id)
+            if row is None:
+                return jsonify({'error': 'Batch not found.'}), 404
+            _, status, _, raw_plan, raw_result, _ = row
+            if status in {'pending', 'processing'}:
+                plan = json.loads(raw_plan)
+                plan['stop_requested'] = True
+                conn.execute('UPDATE channel_operations SET payload_data = ? WHERE id = ?',
+                             (json.dumps(plan), job_id))
+                if status == 'pending':
+                    # A queued job cannot be claimed once this transaction commits.
+                    result = {'phase': plan['phase'], 'state': 'stopped', 'rows': [],
+                              'skipped': plan.get('skipped', [])}
+                    conn.execute(
+                        """UPDATE channel_operations SET status = 'completed', result_data = ?,
+                           processed_at = CURRENT_TIMESTAMP WHERE id = ?""",
+                        (json.dumps(result), job_id),
+                    )
+                conn.commit()
+                return jsonify(id=job_id, stop_requested=True), 202 if status == 'processing' else 200
+            result = json.loads(raw_result) if raw_result else {}
+            if result.get('state') == 'stopped':
+                return jsonify(id=job_id, stop_requested=True)
+            return jsonify({'error': 'This batch is already finished.'}), 409
 
     @blueprint.post(API + '/<int:job_id>/continue')
     def continue_batch(job_id):

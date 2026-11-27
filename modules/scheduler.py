@@ -27,7 +27,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from meshcore.events import EventType
 
 from .batch_commands import OPERATION as BATCH_COMMANDS_OPERATION
-from .batch_commands import run_batch
+from .batch_commands import BatchStop, run_batch
 from .clock_observations import latest_clock_samples, observation_window, parse_timestamp, utc_iso
 from .clock_reply import ClockReplyWatch
 from .commands.bbs_command import (
@@ -2362,6 +2362,15 @@ class MessageScheduler:
             self.logger.exception(f"Error in _process_radio_operations: {e}")
 
     async def _run_repeater_batch(self, op_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        def stopped():
+            with self.bot.db_manager.connection() as conn:
+                row = conn.execute(
+                    """SELECT json_extract(payload_data, '$.stop_requested') FROM channel_operations
+                       WHERE id = ? AND status = 'processing' AND claim_owner_boot_id = ?""",
+                    (op_id, self._claim_owner_boot_id),
+                ).fetchone()
+            return row is None or bool(row[0])
+
         def publish(result):
             with self.bot.db_manager.connection() as conn:
                 cursor = conn.execute(
@@ -2376,6 +2385,7 @@ class MessageScheduler:
         return await run_batch(
             self.bot, payload, publish, self._remote_cli_lock,
             clock_reply_deadline=lambda key: self._last_clock_cli_send.get(key, float('-inf')) + self._clock_reply_window(),
+            stop=BatchStop(stopped),
         )
 
     async def _process_config_operations(self):
