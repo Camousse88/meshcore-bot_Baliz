@@ -31,7 +31,7 @@ def test_upgrade_from_deployed_baliz_keeps_usage_and_channel_consent(starting_ve
     MigrationRunner(conn, logging.getLogger(__name__)).run()
     assert conn.execute('SELECT * FROM assistant_function_usage').fetchall() == [(123, 'weather.forecast')]
     assert conn.execute('SELECT * FROM channel_web_visibility').fetchall() == [('existing-channel-identity', 1)]
-    assert conn.execute('SELECT MAX(version) FROM schema_version').fetchone()[0] == 36
+    assert conn.execute('SELECT MAX(version) FROM schema_version').fetchone()[0] == MIGRATIONS[-1][0]
     assert conn.execute('SELECT description FROM schema_version WHERE version=34').fetchone()[0] == 'channel occupancy buckets and sender share'
     assert conn.execute('SELECT message FROM bbs_messages').fetchall() == [('legacy private message',)]
     assert conn.execute('SELECT target,enabled,auto_clkreboot_enabled FROM clock_sync_targets').fetchall() == [('existing-target',1,1)]

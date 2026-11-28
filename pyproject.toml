@@ -82,6 +82,7 @@ modules = [
     "web_viewer/static/*/*/*",
     "web_viewer/static/*/*/*/*",
     "templates/*.ini",
+    "geo_data/*.geojson.gz",
 ]
 translations = ["*.json"]
 "data.randomlines" = ["*.txt"]

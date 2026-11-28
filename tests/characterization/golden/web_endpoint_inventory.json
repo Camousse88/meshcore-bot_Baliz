@@ -21,6 +21,28 @@
    "GET"
   ]
  },
+ "/admin/batch-commands": {
+  "GET locked anon": {
+   "content_type": "text/html",
+   "csp_script_src": "script-src 'self' 'nonce-X'",
+   "location": "/login?next=/admin/batch-commands",
+   "status": 302,
+   "x_content_type_options": "nosniff",
+   "x_frame_options": "SAMEORIGIN"
+  },
+  "GET open": {
+   "content_type": "text/html",
+   "csp_script_src": "script-src 'self' 'nonce-X'",
+   "location": "",
+   "status": 403,
+   "x_content_type_options": "nosniff",
+   "x_frame_options": "SAMEORIGIN"
+  },
+  "endpoint": "batch_commands.page",
+  "methods": [
+   "GET"
+  ]
+ },
  "/admin/config": {
   "GET locked anon": {
    "content_type": "text/html",
@@ -87,6 +109,54 @@
    "GET"
   ]
  },
+ "/api/admin/batch-commands": {
+  "POST locked anon": {
+   "content_type": "application/json",
+   "csp_script_src": "script-src 'self' 'unsafe-inline'",
+   "location": "",
+   "status": 401,
+   "x_content_type_options": "nosniff",
+   "x_frame_options": "SAMEORIGIN"
+  },
+  "endpoint": "batch_commands.start",
+  "methods": [
+   "POST"
+  ]
+ },
+ "/api/admin/batch-commands/<int:job_id>": {
+  "endpoint": "batch_commands.status",
+  "methods": [
+   "GET"
+  ]
+ },
+ "/api/admin/batch-commands/<int:job_id>/continue": {
+  "POST locked anon": {
+   "content_type": "application/json",
+   "csp_script_src": "script-src 'self' 'unsafe-inline'",
+   "location": "",
+   "status": 401,
+   "x_content_type_options": "nosniff",
+   "x_frame_options": "SAMEORIGIN"
+  },
+  "endpoint": "batch_commands.continue_batch",
+  "methods": [
+   "POST"
+  ]
+ },
+ "/api/admin/batch-commands/<int:job_id>/stop": {
+  "POST locked anon": {
+   "content_type": "application/json",
+   "csp_script_src": "script-src 'self' 'unsafe-inline'",
+   "location": "",
+   "status": 401,
+   "x_content_type_options": "nosniff",
+   "x_frame_options": "SAMEORIGIN"
+  },
+  "endpoint": "batch_commands.stop",
+  "methods": [
+   "POST"
+  ]
+ },
  "/api/admin/clock-sync-admin/run-now": {
   "POST locked anon": {
    "content_type": "application/json",
@@ -99,6 +169,20 @@
   "endpoint": "api_admin_clock_sync_admin_run_now",
   "methods": [
    "POST"
+  ]
+ },
+ "/api/admin/clock-sync-admin/schedule": {
+  "PUT locked anon": {
+   "content_type": "application/json",
+   "csp_script_src": "script-src 'self' 'unsafe-inline'",
+   "location": "",
+   "status": 401,
+   "x_content_type_options": "nosniff",
+   "x_frame_options": "SAMEORIGIN"
+  },
+  "endpoint": "api_clock_sync_admin_schedule",
+  "methods": [
+   "PUT"
   ]
  },
  "/api/admin/radio-offline-clear": {
@@ -1952,6 +2036,42 @@
    "GET"
   ]
  },
+ "/api/time/repeaters": {
+  "GET locked anon": {
+   "content_type": "application/json",
+   "csp_script_src": "script-src 'self' 'unsafe-inline'",
+   "location": "",
+   "status": 200,
+   "x_content_type_options": "nosniff",
+   "x_frame_options": "SAMEORIGIN"
+  },
+  "GET open": {
+   "content_type": "application/json",
+   "csp_script_src": "script-src 'self' 'unsafe-inline'",
+   "location": "",
+   "status": 200,
+   "x_content_type_options": "nosniff",
+   "x_frame_options": "SAMEORIGIN"
+  },
+  "endpoint": "api_time_repeaters",
+  "methods": [
+   "GET"
+  ]
+ },
+ "/api/time/targets": {
+  "POST locked anon": {
+   "content_type": "application/json",
+   "csp_script_src": "script-src 'self' 'unsafe-inline'",
+   "location": "",
+   "status": 400,
+   "x_content_type_options": "nosniff",
+   "x_frame_options": "SAMEORIGIN"
+  },
+  "endpoint": "api_time_add_target",
+  "methods": [
+   "POST"
+  ]
+ },
  "/api/toggle-star-contact": {
   "POST locked anon": {
    "content_type": "application/json",
@@ -2622,7 +2742,7 @@
  "/time": {
   "GET locked anon": {
    "content_type": "text/html",
-   "csp_script_src": "script-src 'self' 'unsafe-inline'",
+   "csp_script_src": "script-src 'self' 'nonce-X'",
    "location": "",
    "status": 200,
    "x_content_type_options": "nosniff",
@@ -2630,7 +2750,7 @@
   },
   "GET open": {
    "content_type": "text/html",
-   "csp_script_src": "script-src 'self' 'unsafe-inline'",
+   "csp_script_src": "script-src 'self' 'nonce-X'",
    "location": "",
    "status": 200,
    "x_content_type_options": "nosniff",

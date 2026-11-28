@@ -35,6 +35,7 @@ def test_dispatch_counts_authorized_call_once():
     owner.bot.db_manager = db
     owner.bot.command_manager.commands = {'llm': command}
     owner.get_config_value.side_effect = lambda *a, **kw: kw.get("fallback")
+    owner.get_max_message_length.return_value = 500
     owner.enabled_routes = {'llm'}
     dispatcher = AssistantDispatcher(owner)
     decision = Decision(Route.LLM, 'bonjour', 'test')

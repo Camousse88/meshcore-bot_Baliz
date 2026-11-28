@@ -61,9 +61,10 @@ def test_baliz_migrations_keep_usage_and_new_upstream_columns():
     from modules.db_migrations import MIGRATIONS
     versions = [entry[0] for entry in MIGRATIONS]
     assert len(versions) == len(set(versions))
-    assert 'assistant' in dict((v, name) for v, name, fn in MIGRATIONS)[30]
-    assert 'single-byte' in dict((v, name) for v, name, fn in MIGRATIONS)[31]
-    assert 'scope_verdict' in dict((v, name) for v, name, fn in MIGRATIONS)[32]
+    migrations = {version: name for version, name, _ in MIGRATIONS}
+    assert 'assistant' in migrations[30]
+    assert 'single-byte' in migrations[31]
+    assert 'scope_verdict' in migrations[32]
 
 
 def test_radio_markdown_cleanup_keeps_region_literals_and_command_placeholders():
@@ -75,6 +76,7 @@ def test_radio_markdown_cleanup_keeps_region_literals_and_command_placeholders()
 
 def test_upgrade_from_baliz_version_30_preserves_usage_data():
     import sqlite3
+
     from modules.db_migrations import MIGRATIONS, MigrationRunner
     conn = sqlite3.connect(':memory:')
     conn.executescript('''
