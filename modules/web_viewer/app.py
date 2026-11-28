@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timedelta, timezone  # noqa: F401  timedelta kept for modules.web_viewer.app.timedelta
@@ -1369,8 +1370,7 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
         # published, packets as ciphertext plus radio metadata (never server-side
         # plaintext). The log stream stays admin-only.
         # Read-only explainers (regions, airtime, time, infos, bbs) join the
-        # public surface: every card they render is fed by the public GET APIs
-        # below, and their write controls are hidden from anonymous visitors.
+        # public surface, with separate routes for allowed public actions.
         _PUBLIC_PAGE_PATHS = frozenset([
             '/', '/contacts', '/mesh', '/realtime',
             '/regions', '/airtime', '/bbs', '/time', '/infos', '/channels',
@@ -1420,6 +1420,7 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
             # /contacts already publishes publicly (name, key, drift, battery).
             # POST/PUT/DELETE and the per-target history/run-now routes stay admin.
             '/api/clock-sync-targets-admin',
+            '/api/time/repeaters',
             # Multibyte rollout: per-node hash sizes and traffic counts from
             # adverts and paths, all mesh-visible.
             '/api/multibyte-rollout',
@@ -1431,11 +1432,13 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
         # packet stream: ciphertext and radio metadata, never plaintext.
         _PUBLIC_API_GET_PREFIXES = ('/api/packets/by-hash/',)
 
-        # Read-only POST helpers used by public Contacts / Mesh info panels.
+        # Public POST routes for lookups and repeater registration.
         _PUBLIC_API_POST_PATHS = frozenset([
             '/api/mesh/entry-points',
             '/api/decode-path',
             '/api/mesh/resolve-path',
+            # Public registration accepts only the full key of a known repeater.
+            '/api/time/targets',
         ])
 
         def _is_local_redirect(url: str) -> bool:
@@ -1501,6 +1504,7 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
             if request.method in ('GET', 'HEAD', 'OPTIONS') and (
                 path in _PUBLIC_PAGE_PATHS or path in _PUBLIC_API_GET_PATHS
                 or path.startswith(_PUBLIC_API_GET_PREFIXES)
+                or request.endpoint == 'api_battery_history'
             ):
                 return
             if request.method in ('POST', 'OPTIONS') and path in _PUBLIC_API_POST_PATHS:
@@ -1567,6 +1571,7 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
                 'batch_commands.page',
                 'regions_page',
                 'airtime_page',
+                'time_page',
                 'channels_page',
                 'channel_settings_page',
                 'logs',
@@ -6579,6 +6584,9 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
             (default 7 days), for the contacts-page battery badge's history
             chart. JSON shape: {"public_key": ..., "days": N,
             "points": [{"observed_at": str, "voltage": float}, ...]}."""
+            if re.fullmatch(r'[0-9a-fA-F]{64}', public_key) is None:
+                return jsonify({'error': 'Clé publique invalide.'}), 400
+            public_key = public_key.lower()
             try:
                 days = int(request.args.get('days', 7))
             except (TypeError, ValueError):
@@ -6589,7 +6597,7 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
                     rows = conn.execute(
                         """
                         SELECT observed_at, voltage FROM battery_observations
-                        WHERE public_key = ?
+                        WHERE public_key = ? COLLATE NOCASE
                             AND observed_at >= strftime('%Y-%m-%d %H:%M:%S', 'now', ?)
                         ORDER BY observed_at
                         """,
@@ -6599,7 +6607,49 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
                 return jsonify({'public_key': public_key, 'days': days, 'points': points})
             except Exception as e:
                 self.logger.error(f"Error reading battery history for {public_key[:12]}...: {e}")
-                return jsonify({'error': str(e)}), 500
+                return jsonify({'error': 'Impossible de charger l’historique de batterie.'}), 500
+
+        @self.app.get('/api/time/repeaters')
+        def api_time_repeaters():
+            query = sanitize_name(request.args.get('q', ''), max_length=96).strip()
+            if len(query) < 2:
+                return jsonify(matches=[])
+            try:
+                with self._with_db_connection() as conn:
+                    return jsonify(matches=_time_repeater_matches(conn, query, self.config))
+            except sqlite3.Error:
+                self.logger.exception('Error searching Time repeaters')
+                return jsonify(error='La recherche est momentanément indisponible.'), 500
+
+        @self.app.post('/api/time/targets')
+        def api_time_add_target():
+            payload = request.get_json(silent=True)
+            key = payload.get('public_key') if isinstance(payload, dict) and set(payload) == {'public_key'} else None
+            if not isinstance(key, str) or re.fullmatch(r'[0-9a-fA-F]{64}', key) is None:
+                return jsonify(error='Sélectionnez un répéteur dans les résultats.'), 400
+            key = key.lower()
+            try:
+                with self._with_db_connection() as conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    repeater = conn.execute(
+                        "SELECT name FROM complete_contact_tracking WHERE lower(public_key) = ? AND lower(role) = 'repeater'",
+                        (key,),
+                    ).fetchone()
+                    if repeater is None:
+                        return jsonify(error='Ce répéteur est inconnu de Baliz.'), 404
+                    registered = {row[0].casefold() for row in conn.execute('SELECT target FROM clock_sync_targets')}
+                    name = repeater['name']
+                    if key in registered or name.casefold() in registered:
+                        return jsonify(error='Ce répéteur est déjà inscrit.'), 409
+                    cursor = conn.execute(
+                        'INSERT INTO clock_sync_targets (target, auto_clkreboot_enabled) VALUES (?, 0)', (key,),
+                    )
+                    conn.commit()
+                    return jsonify(id=cursor.lastrowid, name=name, public_key=key), 201
+            except sqlite3.Error:
+                self.logger.exception('Error registering Time repeater')
+                return jsonify(error='Impossible d’inscrire le répéteur pour le moment.'), 500
+
         @self.app.route('/api/clock-sync-targets')
         def api_clock_sync_targets():
             """Get Clock_Sync_Admin targets with their synchronization status"""
@@ -8138,6 +8188,48 @@ def main(argv: list[str] | None = None) -> None:
         # so getppid() would not be the bot and the port could outlive it.
         run_kwargs["use_reloader"] = False
     viewer.run(host=args.host, port=args.port, debug=args.debug, **run_kwargs)
+
+def _time_repeater_matches(conn, query: str, config) -> list[dict[str, Any]]:
+    def words(value: str) -> list[str]:
+        folded = unicodedata.normalize('NFKD', value.casefold())
+        plain = ''.join(char for char in folded if not unicodedata.combining(char))
+        return re.findall(r'[^\W_]+', plain)
+
+    terms = words(query)
+    if not terms:
+        return []
+    needle = ''.join(terms)
+    key_query = re.sub(r'[\s:-]+', '', query.casefold())
+    search_key = re.fullmatch(r'[0-9a-f]{2,64}', key_query) is not None
+    registered = {row[0].casefold() for row in conn.execute('SELECT target FROM clock_sync_targets')}
+    matches = []
+    for name, public_key, last_heard in conn.execute(
+        "SELECT name, public_key, last_heard FROM complete_contact_tracking WHERE lower(role) = 'repeater'",
+    ):
+        if not validate_pubkey_format(public_key, expected_length=64):
+            continue
+        key = public_key.lower()
+        display_name = name or key[:12]
+        normalized = ''.join(words(display_name))
+        if search_key and key == key_query:
+            rank = 0
+        elif normalized == needle:
+            rank = 1
+        elif normalized.startswith(needle):
+            rank = 2
+        elif search_key and key.startswith(key_query):
+            rank = 3
+        elif needle in normalized or all(term in normalized for term in terms):
+            rank = 4
+        else:
+            continue
+        heard = parse_timestamp(last_heard, config=config)
+        details = {'name': display_name, 'public_key': key, 'last_heard': heard,
+                   'registered': key in registered or display_name.casefold() in registered}
+        matches.append(((rank, -(heard or 0), display_name.casefold(), key), details))
+    matches.sort(key=lambda match: match[0])
+    return [details for _, details in matches[:10]]
+
 
 def _validate_clock_sync_target(raw: Any) -> tuple[bool, str, str]:
     """Validate a Clock_Sync_Admin target (node name or public key).

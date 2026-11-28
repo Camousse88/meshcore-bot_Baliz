@@ -1570,17 +1570,56 @@ class TestRoleBasedAccess:
             resp = auth_client.get(api)
             assert resp.status_code == 200, f"{api} should be readable without auth"
 
-    def test_time_page_write_controls_hidden_from_anonymous(self, auth_client):
-        """The /time page renders read-only for anonymous visitors (server-gated)."""
+    def test_time_page_public_registration_keeps_admin_controls_protected(self, auth_client):
         html = auth_client.get("/time").get_data(as_text=True)
         assert 'id="clock-sync-run-now-btn"' not in html
-        assert 'id="add-target-btn"' not in html
-        assert 'id="new-target-input"' not in html
-        # ...and reappears after login.
+        assert 'id="add-target-btn"' in html
+        assert 'id="new-target-input"' in html
+        assert 'data-admin-add-url=' not in html
         auth_client.post("/login", data={"password": "secret123"})
         html = auth_client.get("/time").get_data(as_text=True)
         assert 'id="clock-sync-run-now-btn"' in html
-        assert 'id="add-target-btn"' in html
+        assert 'data-admin-add-url=' in html
+
+    def test_time_public_lookup_registration_and_battery_history(self, auth_client, auth_viewer):
+        target, registered, companion = 'a72e' * 16, 'b135' * 16, 'c216' * 16
+        with auth_viewer.db_manager.connection() as conn:
+            conn.executemany(
+                "INSERT INTO complete_contact_tracking (name, public_key, role, last_heard) VALUES (?, ?, ?, datetime('now'))",
+                [('FR29_Rpt_Ménez-Centre', target, 'repeater'), ('Répéteur Préfounet', registered, 'repeater'),
+                 ('Menez Centre', companion, 'companion')],
+            )
+            conn.execute("INSERT INTO clock_sync_targets (target) VALUES ('Répéteur Préfounet')")
+            conn.execute("INSERT INTO battery_observations (public_key, voltage, observed_at) VALUES (?, 3.95, datetime('now'))", (target,))
+            queued = conn.execute('SELECT COUNT(*) FROM channel_operations').fetchone()[0]
+            conn.commit()
+
+        matches = auth_client.get('/api/time/repeaters', query_string={'q': 'centre Menez'}).json['matches']
+        assert [(node['public_key'], node['registered']) for node in matches] == [(target, False)]
+        matches = auth_client.get('/api/time/repeaters?q=A7-2E').json['matches']
+        assert matches[0]['public_key'] == target
+        assert auth_client.get('/api/time/repeaters?q=prefounet').json['matches'][0]['registered'] is True
+
+        def register(**data):
+            return auth_client.post('/api/time/targets', json=data, headers={'X-Requested-With': 'XMLHttpRequest'})
+
+        assert register(public_key=target[:12]).status_code == 400
+        assert register(public_key=target, auto_clkreboot_enabled=True).status_code == 400
+        assert register(public_key=companion).status_code == 404
+        assert register(public_key=registered).status_code == 409
+        response = register(public_key=target.upper())
+        assert response.status_code == 201 and response.json['public_key'] == target
+        assert register(public_key=target).status_code == 409
+        assert auth_client.get('/api/time/repeaters?q=a72e').json['matches'][0]['registered'] is True
+        with auth_viewer.db_manager.connection() as conn:
+            assert tuple(conn.execute('SELECT enabled, auto_clkreboot_enabled FROM clock_sync_targets WHERE target = ?',
+                                      (target,)).fetchone()) == (1, 0)
+            assert conn.execute('SELECT COUNT(*) FROM channel_operations').fetchone()[0] == queued
+
+        history = auth_client.get(f'/api/battery/{target}/history?days=7')
+        assert history.status_code == 200
+        assert [point['voltage'] for point in history.json['points']] == [3.95]
+        assert auth_client.get('/api/battery/invalide/history').status_code == 400
 
     def test_clock_sync_mutations_require_auth(self, auth_client):
         """Making the targets list GET-public must not leak its write routes."""

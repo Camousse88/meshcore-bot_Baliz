@@ -56,7 +56,7 @@ test('Trédudon good measurement and earlier missing ACK are presented separatel
     assert.doesNotMatch(container.innerHTML, /3591s|>\s*Fail\s*</);
 });
 
-test('anonymous visitors get a read-only table without admin controls', () => {
+test('anonymous visitors can open battery history without seeing admin controls', () => {
     const anonContainer = { innerHTML: '' };
     const anon = vm.createContext({ Date: FixedDate, document: {
         getElementById: () => anonContainer, querySelectorAll: () => [],
@@ -66,14 +66,16 @@ test('anonymous visitors get a read-only table without admin controls', () => {
     vm.runInContext(html.slice(start, end) + '\nglobalThis.TimeClass = TimeViewer;', anon);
     const instance = Object.create(anon.TimeClass.prototype);
     instance.escapeHtml = value => String(value);
-    instance.updateTargets([{ id: 1, target: 'ab'.repeat(32), contact_name: 'Relay A', enabled: true,
+    const key = 'ab'.repeat(32);
+    instance.updateTargets([{ id: 1, target: key, public_key: key, battery_voltage: 3.95, contact_name: 'Relay A', enabled: true,
         clock_state: 'in_sync', clock_drift_status: 'in_sync', clock_timestamp_valid: true, clock_drift: 9,
         clock_observed_at: Date.parse('2026-11-05T11:52:11Z') / 1000, clock_source: 'message',
         last_sync_success: true, last_sync_at: '2026-11-05T11:53:23+00:00',
     }]);
     assert.match(anonContainer.innerHTML, /Relay A/);
     assert.doesNotMatch(anonContainer.innerHTML, /<th class="text-end">Actions|Auto clkreboot/);
-    assert.doesNotMatch(anonContainer.innerHTML, /toggleTarget|toggleAutoClkreboot|promptDelete|showHistory/);
+    assert.doesNotMatch(anonContainer.innerHTML, /data-target-action/);
+    assert.match(anonContainer.innerHTML, new RegExp(`<button[^>]+data-battery-key="${key}"`));
 });
 
 test('clock rejection and stale measurements cannot render as success', () => {
@@ -82,36 +84,37 @@ test('clock rejection and stale measurements cannot render as success', () => {
     assert.doesNotMatch(viewer.clockStatusBadge('rejected'), /bg-success|OK/);
 });
 
-test('real page initialization wires the switch to its saved-setting method', () => {
+test('real page initialization wires the switch to its saved-setting method', async () => {
     let ready;
-    let host;
+    let onChange;
     let refreshes = 0;
     const puts = [];
+    const table = { addEventListener: (name, callback) => { if (name === 'change') onChange = callback; } };
     const doc = {
         addEventListener: (name, callback) => { if (name === 'DOMContentLoaded') ready = callback; },
-        createElement: () => ({ style: {} }),
-        body: { appendChild: element => { host = element; } },
-        getElementById: () => null,
+        getElementById: id => id === 'clock-sync-targets-container' ? table : { addEventListener() {} },
     };
-    const runtime = vm.createContext({ document: doc, fetch: async (url, options) => {
+    const runtime = vm.createContext({ document: doc, setInterval: () => 0, fetch: async (url, options) => {
         puts.push({ url, options });
         return { ok: true };
     }, alert: message => { throw new Error(message); } });
-    // Run the actual DOMContentLoaded block as well as the class. Avoid unrelated
-    // background polling; the real switch callback and PUT method remain intact.
+    // Run the real delegated change callback, with background polling disabled.
     const script = html.slice(start, html.indexOf('</script>', start));
     vm.runInContext(script + '\nglobalThis.TimeClass = TimeViewer;', runtime);
-    runtime.TimeClass.prototype.init = function () {};
-    runtime.TimeClass.prototype.loadData = async function () { refreshes++; };
+    let saved;
+    const updated = new Promise(resolve => { saved = resolve; });
+    runtime.TimeClass.prototype.loadData = async function () {
+        refreshes++;
+        if (puts.length) saved();
+    };
     ready();
-    assert.equal(typeof host.toggleAutoClkreboot, 'function');
-    return host.toggleAutoClkreboot(7, true).then(() => {
-        assert.equal(puts.length, 1);
-        assert.equal(puts[0].url, '/api/clock-sync-targets-admin/7');
-        assert.deepEqual(JSON.parse(puts[0].options.body), { auto_clkreboot_enabled: true });
-        assert.equal(puts[0].options.method, 'PUT');
-        assert.equal(refreshes, 1);
-    });
+    onChange({ target: { closest: () => ({ checked: true, dataset: { targetId: '7' } }) } });
+    await updated;
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].url, '/api/clock-sync-targets-admin/7');
+    assert.deepEqual(JSON.parse(puts[0].options.body), { auto_clkreboot_enabled: true });
+    assert.equal(puts[0].options.method, 'PUT');
+    assert.equal(refreshes, 2);
 });
 
 test('rejected setting updates report the error and reload the persisted value', async () => {

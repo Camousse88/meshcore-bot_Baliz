@@ -15,6 +15,13 @@
     .time-targets-table td {overflow-wrap:anywhere}
     .time-targets-table .time-target-name {min-width:0}
     .time-targets-header {gap:12px;flex-wrap:wrap}
+    .time-repeater-form {max-width: 38rem;}
+    .time-repeater-options {
+        z-index: 10; max-height: min(18rem, 42vh); overflow-y: auto;
+        top: 100%; inset-inline: 0;
+    }
+    .time-repeater-options .active .text-muted {color: inherit !important;}
+    button.battery-badge {cursor: pointer;}
     @media(max-width:991.98px) {
         .time-config-methods {grid-template-columns:minmax(0,1fr)}
         .time-page-heading h1 {font-size:clamp(1.35rem,5.2vw,1.8rem);line-height:1.25}
@@ -83,7 +90,7 @@
                         </ol>
                     </section>
                 </div>
-                <p class="alert alert-info mt-3 mb-0">Pour terminer, ajoutez votre répéteur dans <strong><a href="#new-target-input">Clock_Sync_Admin Targets</a></strong>, dans le champ ci-dessous.</p>
+                <p class="alert alert-info mt-3 mb-0">Une fois Baliz autorisé, <strong><a href="#new-target-input">inscrivez votre répéteur à la synchronisation</a></strong>.</p>
             </div>
         </div>
     </div>
@@ -104,23 +111,29 @@
             <div class="card-body">
                 <div id="clock-sync-run-now-alert" class="alert d-none" role="alert"></div>
 
-                <!-- Add target (admin only; anonymous visitors get a read-only table) -->
-                {% if not auth_enabled or is_admin %}
-                <div class="mb-3" style="max-width: 500px;">
+                <form id="time-repeater-form" class="time-repeater-form mb-3"
+                      data-search-url="{{ url_for('api_time_repeaters') }}"
+                      data-add-url="{{ url_for('api_time_add_target') }}"
+                      {% if not auth_enabled or is_admin %}data-admin-add-url="{{ url_for('api_clock_sync_targets_admin_add') }}"{% endif %}>
+                    <label for="new-target-input" class="form-label fw-semibold">Inscrire un répéteur</label>
                     <div class="position-relative">
                         <div class="input-group">
-                            <input type="text" class="form-control" id="new-target-input" placeholder="Name or public key..." autocomplete="off">
-                            <button class="btn btn-outline-primary" id="add-target-btn" type="button">
-                                <i class="fas fa-plus me-1"></i>Add
+                            <input type="search" class="form-control" id="new-target-input" placeholder="Nom ou début de clé publique"
+                                   maxlength="96" autocomplete="off" autocapitalize="off" spellcheck="false"
+                                   role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="target-suggestions"
+                                   aria-describedby="time-target-status">
+                            <button class="btn btn-outline-primary" id="add-target-btn" type="submit" disabled>
+                                <i class="fas fa-plus me-1" aria-hidden="true"></i>Inscrire
                             </button>
                         </div>
-                        <div id="target-suggestions" class="list-group position-absolute w-100 shadow" style="z-index: 1050; display: none;"></div>
+                        <div id="target-suggestions" class="list-group position-absolute shadow time-repeater-options" role="listbox"
+                             aria-label="Répéteurs trouvés" hidden></div>
                     </div>
-                </div>
-                {% endif %}
+                    <p id="time-target-status" class="form-text mb-0" role="status"></p>
+                </form>
 
                 <!-- Targets list -->
-                <div id="clock-sync-targets-container">
+                <div id="clock-sync-targets-container" data-battery-url="{{ url_for('api_battery_history', public_key='PUBLIC_KEY') }}">
                     <div class="text-center text-muted">
                         <i class="fas fa-spinner fa-spin"></i> Loading targets...
                     </div>
@@ -179,7 +192,7 @@
 
 {% block extra_js %}
 <script src="{{ url_for('static', filename='js/clock_drift.js') }}"></script>
-<script>
+<script nonce="{{ g.csp_nonce }}">
     class TimeViewer {
         constructor() {
             this.refreshInterval = null;
@@ -196,18 +209,40 @@
             if (runNowBtn) runNowBtn.addEventListener('click', () => this.runClockSyncNow());
 
             const addBtn = document.getElementById('add-target-btn');
-            if (addBtn) addBtn.addEventListener('click', () => this.addTarget());
             const input = document.getElementById('new-target-input');
-            if (input) {
-                input.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.addTarget(); });
-                input.addEventListener('input', () => this.onTargetInput());
-            }
-            // Close the suggestions dropdown when clicking outside of it
-            document.addEventListener('click', (e) => {
-                const box = document.getElementById('target-suggestions');
-                if (box && box.style.display !== 'none' && !box.contains(e.target) && e.target !== input) {
-                    this.hideSuggestions();
+            this.targetPicker = {
+                form: document.getElementById('time-repeater-form'), input, button: addBtn,
+                list: document.getElementById('target-suggestions'), status: document.getElementById('time-target-status'),
+                active: -1, matches: [], selected: null, manual: false, saving: false,
+            };
+            input.addEventListener('keydown', (event) => this.onTargetKey(event));
+            input.addEventListener('input', () => this.onTargetInput());
+            this.targetPicker.form.addEventListener('submit', (event) => {
+                event.preventDefault();
+                this.addTarget();
+            });
+            document.addEventListener('pointerdown', (event) => {
+                if (!this.targetPicker.form.contains(event.target)) this.hideSuggestions();
+            });
+            const targetTable = document.getElementById('clock-sync-targets-container');
+            targetTable.addEventListener('click', (event) => {
+                const battery = event.target.closest('button[data-battery-key]');
+                if (battery) {
+                    this.showBatteryHistory(battery.dataset.batteryKey);
+                    return;
                 }
+                const action = event.target.closest('button[data-target-action]');
+                if (!action) return;
+                const target = this.lastTargetsData.find(row => String(row.id) === action.dataset.targetId);
+                if (!target) return;
+                const name = target.contact_name || target.target;
+                if (action.dataset.targetAction === 'history') this.showHistory(target.id, name);
+                if (action.dataset.targetAction === 'delete') this.promptDelete(target.id, name);
+                if (action.dataset.targetAction === 'toggle') this.toggleTarget(target.id, target.enabled);
+            });
+            targetTable.addEventListener('change', (event) => {
+                const input = event.target.closest('input[data-target-action="auto"]');
+                if (input) this.toggleAutoClkreboot(Number(input.dataset.targetId), input.checked);
             });
 
             const confirmBtn = document.getElementById('confirm-delete-btn');
@@ -280,117 +315,161 @@
         }
 
         onTargetInput() {
-            const input = document.getElementById('new-target-input');
-            if (!input) return;
-            const value = (input.value || '').trim();
-            this._selectedPubkey = null;
-            if (value.length < 2) {
-                this.hideSuggestions();
-                return;
-            }
-            clearTimeout(this._lookupTimer);
-            this._lookupTimer = setTimeout(() => this.runLookup(value), 250);
-        }
-
-        async runLookup(value) {
-            try {
-                const resp = await fetch('/api/clock-sync-targets-admin/resolve?target=' + encodeURIComponent(value));
-                if (!resp.ok) return;
-                const data = await resp.json();
-                const matches = data.matches || [];
-                const input = document.getElementById('new-target-input');
-                if (input && (input.value || '').trim() !== value) return;
-                if (matches.length > 0) this.renderSuggestions(matches);
-                else this.hideSuggestions();
-            } catch (err) { /* ignore */ }
-        }
-
-        renderSuggestions(matches) {
-            const box = document.getElementById('target-suggestions');
-            if (!box) return;
-            box.innerHTML = '';
-            matches.forEach(m => {
-                const el = document.createElement('button');
-                el.type = 'button';
-                el.className = 'list-group-item list-group-item-action';
-                el.style.cssText = 'cursor:pointer;padding:0.45rem 0.75rem;border-left:3px solid transparent;';
-                el.onmouseover = () => { el.style.backgroundColor = 'rgba(0,0,0,0.05)'; el.style.borderLeftColor = '#0d6efd'; };
-                el.onmouseout = () => { el.style.backgroundColor = ''; el.style.borderLeftColor = 'transparent'; };
-                el.innerHTML = `<span style="font-weight:600;">${this.escapeHtml(m.name)}</span> ` +
-                    `<span style="font-size:0.75rem;color:#6c757d;font-family:'Courier New',monospace;">${this.escapeHtml((m.public_key || '').slice(0, 12))}…</span>`;
-                el.addEventListener('click', () => this.selectSuggestion(m));
-                box.appendChild(el);
-            });
-            box.style.display = 'block';
-        }
-
-        selectSuggestion(m) {
-            const input = document.getElementById('new-target-input');
-            if (input) input.value = m.name;
-            this._selectedPubkey = m.public_key;
+            const picker = this.targetPicker;
+            const query = picker.input.value.trim();
+            clearTimeout(picker.timer);
+            picker.lookup?.abort();
+            picker.selected = null;
+            picker.manual = false;
+            picker.matches = [];
             this.hideSuggestions();
-            if (input) input.focus();
+            this.updateTargetButton();
+            picker.status.textContent = '';
+            if (query.length >= 2) picker.timer = setTimeout(() => this.runLookup(query), 220);
+        }
+
+        async runLookup(query) {
+            const picker = this.targetPicker;
+            const lookup = new AbortController();
+            picker.lookup = lookup;
+            picker.status.textContent = 'Recherche…';
+            try {
+                const response = await fetch(`${picker.form.dataset.searchUrl}?q=${encodeURIComponent(query)}`, { signal: lookup.signal });
+                if (!response.ok) throw new Error('Recherche indisponible.');
+                const data = await response.json();
+                if (lookup.signal.aborted || picker.input.value.trim() !== query) return;
+                picker.matches = data.matches || [];
+                if (picker.matches.length) {
+                    picker.status.textContent = `${picker.matches.length} résultat${picker.matches.length > 1 ? 's' : ''}`;
+                    this.renderSuggestions();
+                    if (document.activeElement === picker.input) this.showSuggestions();
+                } else {
+                    picker.manual = Boolean(picker.form.dataset.adminAddUrl) && this.validateTarget(query).ok;
+                    picker.status.textContent = 'Aucun répéteur trouvé.';
+                }
+                this.updateTargetButton();
+            } catch (error) {
+                if (!lookup.signal.aborted) picker.status.textContent = 'Impossible de rechercher pour le moment.';
+            }
+        }
+
+        renderSuggestions() {
+            const { list, matches } = this.targetPicker;
+            list.replaceChildren(...matches.map((match, index) => {
+                const item = document.createElement('button');
+                item.id = `time-repeater-option-${index}`;
+                item.type = 'button';
+                item.tabIndex = -1;
+                item.setAttribute('role', 'option');
+                item.setAttribute('aria-selected', 'false');
+                item.className = 'list-group-item list-group-item-action text-break';
+                const name = document.createElement('span');
+                name.className = 'd-block fw-semibold';
+                name.textContent = match.name;
+                const detail = document.createElement('small');
+                detail.className = 'text-muted';
+                const heard = match.last_heard ? ` · Entendu ${this.formatTimestamp(match.last_heard)}` : '';
+                detail.textContent = `${match.public_key.slice(0, 12)}…${match.registered ? ' · Déjà inscrit' : heard}`;
+                item.append(name, detail);
+                item.addEventListener('pointerdown', (event) => event.preventDefault());
+                item.addEventListener('click', () => this.selectSuggestion(match));
+                return item;
+            }));
+        }
+
+        showSuggestions() {
+            const picker = this.targetPicker;
+            picker.list.hidden = false;
+            picker.input.setAttribute('aria-expanded', 'true');
+        }
+
+        onTargetKey(event) {
+            const picker = this.targetPicker;
+            if (event.isComposing) return;
+            if (event.key === 'Escape') {
+                if (!picker.list.hidden) event.preventDefault();
+                this.hideSuggestions();
+            } else if (event.key === 'Tab') {
+                this.hideSuggestions();
+            } else if (['ArrowDown', 'ArrowUp'].includes(event.key) && picker.matches.length && !picker.selected) {
+                event.preventDefault();
+                this.showSuggestions();
+                const direction = event.key === 'ArrowDown' ? 1 : -1;
+                const index = picker.active < 0 && direction < 0 ? picker.matches.length - 1 : picker.active + direction;
+                picker.active = Math.max(0, Math.min(picker.matches.length - 1, index));
+                [...picker.list.children].forEach((item, position) => {
+                    const active = position === picker.active;
+                    item.classList.toggle('active', active);
+                    item.setAttribute('aria-selected', String(active));
+                });
+                const option = picker.list.children[picker.active];
+                picker.input.setAttribute('aria-activedescendant', option.id);
+                option.scrollIntoView({ block: 'nearest' });
+            } else if (event.key === 'Enter' && !picker.list.hidden) {
+                event.preventDefault();
+                if (picker.active >= 0 || picker.matches.length === 1) {
+                    this.selectSuggestion(picker.matches[Math.max(0, picker.active)]);
+                } else {
+                    picker.status.textContent = 'Choisissez un répéteur dans les résultats.';
+                }
+            }
+        }
+
+        selectSuggestion(match) {
+            const picker = this.targetPicker;
+            picker.input.value = match.name;
+            picker.selected = match;
+            picker.status.textContent = match.registered ? 'Ce répéteur est déjà inscrit.' : `Clé publique ${match.public_key.slice(0, 12)}…`;
+            this.hideSuggestions();
+            this.updateTargetButton();
+            picker.input.focus();
         }
 
         hideSuggestions() {
-            const box = document.getElementById('target-suggestions');
-            if (box) box.style.display = 'none';
+            const picker = this.targetPicker;
+            picker.list.children[picker.active]?.classList.remove('active');
+            picker.list.children[picker.active]?.setAttribute('aria-selected', 'false');
+            picker.active = -1;
+            picker.list.hidden = true;
+            picker.input.setAttribute('aria-expanded', 'false');
+            picker.input.removeAttribute('aria-activedescendant');
+        }
+
+        updateTargetButton() {
+            const picker = this.targetPicker;
+            picker.button.disabled = picker.saving || picker.selected?.registered || (!picker.selected && !picker.manual);
         }
 
         async addTarget() {
-            const input = document.getElementById('new-target-input');
-            const value = (input.value || '').trim();
-            if (!value) return;
-
-            // Client-side validation (defense in depth; backend re-validates)
-            const v = this.validateTarget(value);
-            if (!v.ok) {
-                alert(v.error);
-                return;
-            }
-
-            // Resolve to a known node (name + pubkey) for confirmation.
-            let name = value;
-            let pubkey = this._selectedPubkey || null;
+            const picker = this.targetPicker;
+            if (picker.button.disabled) return;
+            const selected = picker.selected;
+            const name = selected?.name || picker.input.value.trim();
+            if (!selected && !confirm(`Inscrire « ${name} » comme cible non répertoriée ?`)) return;
+            picker.saving = true;
+            picker.input.readOnly = true;
+            this.updateTargetButton();
             try {
-                const resp = await fetch('/api/clock-sync-targets-admin/resolve?target=' + encodeURIComponent(value));
-                if (resp.ok) {
-                    const data = await resp.json();
-                    const matches = data.matches || [];
-                    if (!pubkey && matches.length > 0) {
-                        const exact = matches.find(m => m.name.toLowerCase() === value.toLowerCase() || m.public_key.toLowerCase() === value.toLowerCase());
-                        const pick = exact || matches[0];
-                        name = pick.name;
-                        pubkey = pick.public_key;
-                    }
-                }
-            } catch (err) { /* fall through with name-only */ }
-
-            // Confirm the name / pubkey pair before adding.
-            const message = pubkey
-                ? `Add clock sync target?\n\nName: ${name}\nPublic key: ${pubkey}`
-                : `No known node matches "${value}".\n\nAdd by name only?\nName: ${name}`;
-            if (!confirm(message)) {
-                this.hideSuggestions();
-                return;
-            }
-
-            try {
-                const body = { target: name };
-                if (pubkey) body.public_key = pubkey;
-                const resp = await fetch('/api/clock-sync-targets-admin', {
+                const response = await fetch(selected ? picker.form.dataset.addUrl : picker.form.dataset.adminAddUrl, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-                    body: JSON.stringify(body),
+                    body: JSON.stringify(selected ? { public_key: selected.public_key } : { target: name }),
                 });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.error || 'Failed to add');
-                input.value = '';
-                this._selectedPubkey = null;
-                this.hideSuggestions();
+                const data = await response.json();
+                if (!response.ok) {
+                    if (response.status === 409 && selected) selected.registered = true;
+                    throw new Error(data.error || 'Inscription impossible.');
+                }
+                picker.input.value = '';
+                this.onTargetInput();
+                picker.status.textContent = `« ${name} » est inscrit à la synchronisation.`;
                 this.loadData();
-            } catch (err) {
-                alert('Add failed: ' + err.message);
+            } catch (error) {
+                picker.status.textContent = error.message;
+            } finally {
+                picker.saving = false;
+                picker.input.readOnly = false;
+                this.updateTargetButton();
             }
         }
 
@@ -517,7 +596,7 @@
             this.lastTargetsData = targets;
 
             if (targets.length === 0) {
-                container.innerHTML = `<div class="alert alert-info mb-0"><i class="fas fa-info-circle"></i> No targets configured.${isAdmin ? ' Add one above.' : ''}</div>`;
+                container.innerHTML = '<div class="alert alert-info mb-0">Aucun répéteur inscrit.</div>';
                 return;
             }
 
@@ -548,26 +627,18 @@
 
                 // Battery (Battery_Monitor polls this same target list)
                 let batteryHtml = '<span class="text-muted">-</span>';
-                if (t.public_key && t.battery_voltage !== undefined && t.battery_voltage !== null) {
+                if (/^[a-f0-9]{64}$/i.test(t.public_key || '') && Number.isFinite(t.battery_voltage)) {
                     const batteryClass = {
                         'critical': 'bg-danger',
                         'low': 'bg-warning text-dark',
                         'ok': 'bg-success',
                     }[t.battery_status] || 'bg-secondary';
-                    // Only the pubkey (not the attacker-controlled advert name)
-                    // goes into the attribute -- showBatteryHistory looks the
-                    // name up from lastTargetsData by public_key, same reasoning
-                    // as this file's own promptDelete/showHistory calls already
-                    // apply to displayName.
                     const pct = t.battery_percent;
-                    const pctText = (pct === undefined || pct === null) ? '' : ` / ${pct}%`;
-                    // History modal is admin-only; anonymous badges stay plain text.
-                    const badgeAttrs = isAdmin
-                        ? ` style="cursor:pointer" data-public-key="${t.public_key}" title="Click for 7-day history"`
-                        : '';
-                    batteryHtml = `<span class="badge ${batteryClass} battery-badge"${badgeAttrs}>
-                                     <i class="fas fa-battery-half me-1"></i>${t.battery_voltage.toFixed(2)}V${pctText}
-                                   </span>`;
+                    const pctText = Number.isFinite(pct) ? ` / ${pct}%` : '';
+                    batteryHtml = `<button type="button" class="badge border-0 ${batteryClass} battery-badge"
+                                           data-battery-key="${t.public_key}" title="Historique de batterie sur 7 jours">
+                                     <i class="fas fa-battery-half me-1" aria-hidden="true"></i>${t.battery_voltage.toFixed(2)}V${pctText}
+                                   </button>`;
                 }
 
                 // Last sync time
@@ -577,29 +648,28 @@
                     lastSync = `${delivery}<div class="small text-muted">${this.formatTimestamp(t.last_sync_at)}</div>`;
                 }
 
-                const deleteTitle = `Delete target ${displayTarget}`;
                 const displayName = contactName || displayTarget;
                 const autoClkrebootChecked = t.auto_clkreboot_enabled ? 'checked' : '';
 
                 const nameLink = isAdmin
-                    ? `<a href="#" class="text-decoration-none" onclick="document.querySelector('#TimeViewer').showHistory(${id}, '${displayName.replace(/'/g, "\\'")}')" title="View sync history">
+                    ? `<button type="button" class="btn btn-link p-0 text-start text-decoration-none" data-target-action="history" data-target-id="${id}" title="View sync history">
                             <strong>${displayName}</strong>
-                        </a>`
+                        </button>`
                     : `<strong>${displayName}</strong>`;
                 const autoCell = isAdmin ? `
                     <td data-label="Auto clkreboot">
                         <div class="form-check form-switch mb-0" title="If this target replies 'clock cannot go backwards' (its clock is ahead of real time -- a normal sync can never fix that), automatically clkreboot it then resync it">
                             <input class="form-check-input" type="checkbox" role="switch" aria-label="Auto clkreboot" ${autoClkrebootChecked}
-                                onchange="document.querySelector('#TimeViewer').toggleAutoClkreboot(${id}, this.checked)">
+                                data-target-action="auto" data-target-id="${id}">
                         </div>
                     </td>` : '';
                 const actionsCell = isAdmin ? `
                     <td class="time-target-actions text-end" data-label="Actions">
                         <div class="d-flex gap-1 justify-content-end">
-                            <button class="btn btn-sm ${toggleClass}" title="${toggleTitle}" onclick="document.querySelector('#TimeViewer').toggleTarget(${id}, ${enabled})">
+                            <button type="button" class="btn btn-sm ${toggleClass}" title="${toggleTitle}" data-target-action="toggle" data-target-id="${id}">
                                 <i class="fas ${toggleIcon}"></i>
                             </button>
-                            <button class="btn btn-sm btn-outline-danger" title="${deleteTitle}" onclick="document.querySelector('#TimeViewer').promptDelete(${id}, '${displayName.replace(/'/g, "\\'")}')">
+                            <button type="button" class="btn btn-sm btn-outline-danger" title="Supprimer ce répéteur" data-target-action="delete" data-target-id="${id}">
                                 <i class="fas fa-trash"></i>
                             </button>
                         </div>
@@ -620,69 +690,63 @@
             });
             html += '</tbody></table>';
             container.innerHTML = html;
-            this.setupBatteryBadges();
-        }
-
-        setupBatteryBadges() {
-            if (document.body.dataset.isAdmin !== 'true') return;
-            document.querySelectorAll('.battery-badge').forEach(badge => {
-                if (badge.dataset.setup === 'true') return;
-                badge.dataset.setup = 'true';
-                badge.addEventListener('click', () => this.showBatteryHistory(badge.dataset.publicKey));
-            });
         }
 
         async showBatteryHistory(publicKey) {
+            if (document.getElementById('batteryHistoryModal')) return;
             const target = this.lastTargetsData.find(t => t.public_key === publicKey);
-            const displayName = target ? this.escapeHtml(target.contact_name || target.target || 'Unknown') : 'Unknown';
+            const displayName = target ? this.escapeHtml(target.contact_name || target.target) : 'Répéteur';
             const modalHtml = `
-                <div class="modal fade" id="batteryHistoryModal" tabindex="-1">
+                <div class="modal fade" id="batteryHistoryModal" tabindex="-1" aria-labelledby="battery-history-title" aria-hidden="true">
                     <div class="modal-dialog modal-lg">
                         <div class="modal-content">
                             <div class="modal-header">
-                                <h5 class="modal-title"><i class="fas fa-battery-half me-2"></i>${displayName} — last 7 days</h5>
-                                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                                <h5 class="modal-title" id="battery-history-title"><i class="fas fa-battery-half me-2" aria-hidden="true"></i>${displayName} — 7 derniers jours</h5>
+                                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fermer"></button>
                             </div>
                             <div class="modal-body">
-                                <div id="battery-history-content" class="text-center">
-                                    <i class="fas fa-spinner fa-spin"></i> Loading...
+                                <div id="battery-history-content" class="text-center" role="status">
+                                    <i class="fas fa-spinner fa-spin" aria-hidden="true"></i> Chargement…
                                 </div>
                             </div>
                             <div class="modal-footer">
-                                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fermer</button>
                             </div>
                         </div>
                     </div>
                 </div>
             `;
-            const existingModal = document.getElementById('batteryHistoryModal');
-            if (existingModal) existingModal.remove();
             document.body.insertAdjacentHTML('beforeend', modalHtml);
-
-            const modal = new bootstrap.Modal(document.getElementById('batteryHistoryModal'));
+            const element = document.getElementById('batteryHistoryModal');
+            const modal = new bootstrap.Modal(element);
+            const request = new AbortController();
+            let chart;
             modal.show();
-            document.getElementById('batteryHistoryModal').addEventListener('hidden.bs.modal', () => {
-                document.getElementById('batteryHistoryModal').remove();
+            element.addEventListener('hidden.bs.modal', () => {
+                request.abort();
+                chart?.destroy();
+                modal.dispose();
+                element.remove();
             });
 
-            const content = document.getElementById('battery-history-content');
+            const content = element.querySelector('#battery-history-content');
+            const url = document.getElementById('clock-sync-targets-container').dataset.batteryUrl;
             try {
-                const resp = await fetch(`/api/battery/${encodeURIComponent(publicKey)}/history?days=7`);
-                if (!resp.ok) throw new Error('Failed to load battery history');
+                const resp = await fetch(`${url.replace('PUBLIC_KEY', encodeURIComponent(publicKey))}?days=7`, { signal: request.signal });
+                if (!resp.ok) throw new Error('Impossible de charger l’historique de batterie.');
                 const data = await resp.json();
                 const points = data.points || [];
                 if (points.length === 0) {
-                    content.innerHTML = '<div class="text-muted text-center">No battery data yet.</div>';
+                    content.textContent = 'Aucun relevé de batterie sur les sept derniers jours.';
                     return;
                 }
-                content.innerHTML = '<canvas id="battery-history-chart" height="120"></canvas>';
-                const ctx = document.getElementById('battery-history-chart');
-                new Chart(ctx, {
+                content.innerHTML = '<canvas id="battery-history-chart" height="120" role="img" aria-label="Historique de la tension de batterie"></canvas>';
+                chart = new Chart(content.querySelector('canvas'), {
                     type: 'line',
                     data: {
                         labels: points.map(p => this.formatBatteryTimestamp(p.observed_at)),
                         datasets: [{
-                            label: 'Voltage (V)',
+                            label: 'Tension (V)',
                             data: points.map(p => p.voltage),
                             borderColor: '#0d6efd',
                             backgroundColor: 'rgba(13, 110, 253, 0.1)',
@@ -699,7 +763,10 @@
                     },
                 });
             } catch (err) {
-                content.innerHTML = `<div class="text-danger text-center">${this.escapeHtml(err.message)}</div>`;
+                if (!request.signal.aborted) {
+                    content.classList.add('text-danger');
+                    content.textContent = 'Impossible de charger l’historique de batterie.';
+                }
             }
         }
 
@@ -798,17 +865,6 @@
         }
     }
 
-    document.addEventListener('DOMContentLoaded', () => {
-        const viewer = new TimeViewer();
-        const el = document.createElement('div');
-        el.id = 'TimeViewer';
-        el.style.display = 'none';
-        el._viewer = viewer;
-        document.body.appendChild(el);
-        el.toggleTarget = viewer.toggleTarget.bind(viewer);
-        el.toggleAutoClkreboot = viewer.toggleAutoClkreboot.bind(viewer);
-        el.promptDelete = viewer.promptDelete.bind(viewer);
-        el.showHistory = viewer.showHistory.bind(viewer);
-    });
+    document.addEventListener('DOMContentLoaded', () => new TimeViewer());
 </script>
 {% endblock %}
