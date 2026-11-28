@@ -60,6 +60,42 @@
     </div>
 </div>
 
+<!-- Configuration Info Section -->
+<div class="row mb-4">
+    <div class="col-12">
+        <div class="card h-100 time-config-panel">
+            <div class="card-header">
+                <i class="fas fa-info-circle"></i> Configuration
+            </div>
+            <div class="card-body">
+                <p class="mb-3">Pour permettre à Baliz de synchroniser l’horloge de votre répéteur, ajoutez-le comme <strong>administrateur</strong> avec l’une des deux méthodes suivantes.</p>
+                <div class="time-config-methods">
+                    <section class="time-config-method" aria-labelledby="time-method-app">
+                        <h2 class="h6 mb-3" id="time-method-app">Méthode 1 — Application officielle MeshCore</h2>
+                        <ol class="mb-0 ps-3">
+                            <li>Depuis les contacts de l’application, ouvrez votre répéteur et connectez-vous en administrateur.</li>
+                            <li>Dans ses réglages d’administration, ouvrez <strong>Contrôle d’accès</strong>.</li>
+                            <li>Appuyez sur <strong>+</strong>, puis sélectionnez <strong id="desc-bot-name">[BOT] Baliz</strong> dans vos contacts.</li>
+                            <li>Choisissez le niveau <strong>Admin</strong>, puis validez avec la <strong>coche en haut à droite</strong>.</li>
+                        </ol>
+                    </section>
+                    <section class="time-config-method" aria-labelledby="time-method-cli">
+                        <h2 class="h6 mb-3" id="time-method-cli">Méthode 2 — Commande CLI</h2>
+                        <ol class="mb-0 ps-3">
+                            <li>Dans l’administration de votre répéteur, ouvrez l’onglet <strong>CLI</strong>.</li>
+                            <li>Copiez et exécutez cette commande :
+                                <code class="time-config-cli user-select-all" id="desc-setperm-command">setperm 44c4ed01d4d6015c8047acf5d5539812e6a5a826c8236f704347fd608229659d 3</code>
+                            </li>
+                            <li>Vérifiez que le répéteur répond <strong>OK</strong>.</li>
+                        </ol>
+                    </section>
+                </div>
+                <p class="alert alert-info mt-3 mb-0">Une fois Baliz autorisé, <strong><a href="#new-target-input">inscrivez votre répéteur à la synchronisation</a></strong>.</p>
+            </div>
+        </div>
+    </div>
+</div>
+
 {% if is_admin %}
 <section class="card mb-4" aria-labelledby="time-schedule-title">
     <div class="card-header">
@@ -106,42 +142,6 @@
     </div>
 </section>
 {% endif %}
-
-<!-- Configuration Info Section -->
-<div class="row mb-4">
-    <div class="col-12">
-        <div class="card h-100 time-config-panel">
-            <div class="card-header">
-                <i class="fas fa-info-circle"></i> Configuration
-            </div>
-            <div class="card-body">
-                <p class="mb-3">Pour permettre à Baliz de synchroniser l’horloge de votre répéteur, ajoutez-le comme <strong>administrateur</strong> avec l’une des deux méthodes suivantes.</p>
-                <div class="time-config-methods">
-                    <section class="time-config-method" aria-labelledby="time-method-app">
-                        <h2 class="h6 mb-3" id="time-method-app">Méthode 1 — Application officielle MeshCore</h2>
-                        <ol class="mb-0 ps-3">
-                            <li>Depuis les contacts de l’application, ouvrez votre répéteur et connectez-vous en administrateur.</li>
-                            <li>Dans ses réglages d’administration, ouvrez <strong>Contrôle d’accès</strong>.</li>
-                            <li>Appuyez sur <strong>+</strong>, puis sélectionnez <strong id="desc-bot-name">[BOT] Baliz</strong> dans vos contacts.</li>
-                            <li>Choisissez le niveau <strong>Admin</strong>, puis validez avec la <strong>coche en haut à droite</strong>.</li>
-                        </ol>
-                    </section>
-                    <section class="time-config-method" aria-labelledby="time-method-cli">
-                        <h2 class="h6 mb-3" id="time-method-cli">Méthode 2 — Commande CLI</h2>
-                        <ol class="mb-0 ps-3">
-                            <li>Dans l’administration de votre répéteur, ouvrez l’onglet <strong>CLI</strong>.</li>
-                            <li>Copiez et exécutez cette commande :
-                                <code class="time-config-cli user-select-all" id="desc-setperm-command">setperm 44c4ed01d4d6015c8047acf5d5539812e6a5a826c8236f704347fd608229659d 3</code>
-                            </li>
-                            <li>Vérifiez que le répéteur répond <strong>OK</strong>.</li>
-                        </ol>
-                    </section>
-                </div>
-                <p class="alert alert-info mt-3 mb-0">Une fois Baliz autorisé, <strong><a href="#new-target-input">inscrivez votre répéteur à la synchronisation</a></strong>.</p>
-            </div>
-        </div>
-    </div>
-</div>
 
 <!-- Clock_Sync_Admin Targets Section -->
 <div class="row mb-4">
