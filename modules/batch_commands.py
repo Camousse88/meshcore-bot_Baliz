@@ -2,16 +2,21 @@
 
 import asyncio
 import re
+import secrets
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
+from itertools import count
 from typing import Any
 
 from meshcore import EventType
+from meshcore.events import Event
 from meshcore.packets import TxtType
 
+from .channel_occupancy import lora_airtime_ms
 from .clock_observations import parse_timestamp
 from .clock_reply import ClockReplyWatch
+from .flood_scope import is_global_marker, normalize_scope_name
 from .models import DM_BODY_LIMIT
 
 OPERATION = 'repeater_batch_commands'
@@ -19,10 +24,13 @@ MAX_TARGETS = 100
 MAX_COMMANDS = 30
 FULL_KEY = re.compile(r'[0-9a-f]{64}')
 ERROR_REPLY = re.compile(r'^\(?\s*(?:err\b|error\b|unknown (?:cmd|command)\b|invalid\b|usage\b|denied\b)', re.I)
+REPLY_TAG = re.compile(r'^[0-9a-f]{2}\|', re.I)
+UNKNOWN_CLI = re.compile(r'^(?:(?:err(?:or)?)\s*[-:]\s*)?unknown (?:cmd|command)[.!]?$', re.I)
+TAGS = count(secrets.randbelow(256))
 SUCCESS = {'accepted', 'verified', 'already_absent'}
 LOGIN_MIN_WAIT = 45
 LOGIN_MAX_WAIT = 90
-LOGIN_ATTEMPTS = 2
+LOGIN_ATTEMPTS = 3
 RETRY_DELAY = 2
 FLOOD_PATH_SETTLE = 3
 CLI_MIN_WAIT = 60
@@ -161,14 +169,25 @@ def _radio_ready(bot) -> bool:
     return bool(bot.connected and bot.meshcore and not bot.is_radio_offline and not bot.is_radio_zombie)
 
 
-def _reply_timeout(result, *, minimum: float, maximum: float) -> float:
+def _reply_timeout(result, *, minimum: float, maximum: float, response_seconds: float = 0) -> float:
     payload = getattr(result, 'payload', None)
     suggested_ms = payload.get('suggested_timeout', 0) if isinstance(payload, dict) else 0
     if type(suggested_ms) not in (int, float) or suggested_ms <= 0:
-        return minimum
+        suggested_ms = 0
     # A scheduled send's estimate is in milliseconds. Allow time for the
     # encrypted remote reply to traverse the mesh and reach the host.
-    return max(minimum, min(maximum, suggested_ms / 1000 * 2 + 8))
+    return min(maximum, max(minimum, suggested_ms / 1000 * 2 + 8, response_seconds))
+
+
+def _response_seconds(bot, contact, route, frame_bytes):
+    modulation = getattr(getattr(bot, 'occupancy', None), 'modulation', None)
+    if not callable(modulation) or not route:
+        return 0
+    airtime = lora_airtime_ms(frame_bytes, **modulation()) / 1000
+    if route == 'flood':
+        return 0.5 + 16 * airtime
+    hops = contact.get('out_path_len', -1)
+    return 0.5 + (6 * airtime + 0.25) * (hops + 1) if isinstance(hops, int) and 0 <= hops <= 63 else 0
 
 
 def _companion_rejected(result) -> bool:
@@ -190,19 +209,39 @@ async def _send_frame(bot, meshcore, key, send, reply, stop: BatchStop, *, recov
         stop.check()
         if reply.done() or not _radio_ready(bot) or bot.meshcore is not meshcore:
             return None
-        reset_path = getattr(meshcore.commands, 'reset_path', None)
-        if recover_path and callable(reset_path):
-            try:
-                await asyncio.wait_for(reset_path(key), timeout=COMPANION_TIMEOUT)
-            except (OSError, TimeoutError):
-                pass  # Still allow the scheduled retry on the original route.
-        stop.check()
-        if reply.done():
-            return None
+        commands = meshcore.commands
+        config = getattr(bot, 'config', None)
+        scope = config.get('Channels', 'startup_flood_scope', fallback='').strip() if config is not None else ''
+        scoped = bool(scope and not is_global_marker(scope) and hasattr(commands, '_active_flood_scope_frame'))
+        previous = getattr(commands, '_active_flood_scope_frame', None)
+        temporary_scope = False
         try:
+            if scoped:
+                temporary_scope = True
+                result = await asyncio.wait_for(commands.set_flood_scope(normalize_scope_name(scope)), COMPANION_TIMEOUT)
+                if getattr(result, 'type', None) != EventType.OK:
+                    return Event(EventType.ERROR, {'reason': 'batch_scope_rejected'})
+            reset_path = getattr(commands, 'reset_path', None)
+            if recover_path and callable(reset_path):
+                try:
+                    await asyncio.wait_for(reset_path(key), timeout=COMPANION_TIMEOUT)
+                except (OSError, TimeoutError):
+                    pass  # Still allow the scheduled retry on the original route.
+            stop.check()
+            if reply.done():
+                return None
             return await asyncio.wait_for(send(), timeout=COMPANION_TIMEOUT)
         except (OSError, TimeoutError):
             return None
+        finally:
+            if temporary_scope:
+                try:
+                    restore = commands.send(previous, [EventType.OK, EventType.ERROR]) if previous is not None else commands.set_flood_scope(None)
+                    result = await asyncio.wait_for(restore, COMPANION_TIMEOUT)
+                    if getattr(result, 'type', None) != EventType.OK:
+                        bot.logger.warning('Batch Commands could not restore the radio flood scope.')
+                except (OSError, TimeoutError):
+                    bot.logger.warning('Batch Commands could not restore the radio flood scope.')
 
 
 def _cli_status(command: str, reply: str) -> str:
@@ -217,6 +256,7 @@ async def _send_cli(
     bot, contact, command, seen, attempts: int, progress: Callable[[int, int, float, str], None],
     *, stop: BatchStop | None = None,
     refresh_route: Callable[[asyncio.Future], Awaitable[tuple[str, str]]] | None = None,
+    tag_support: set[bool] | None = None,
 ) -> tuple[str, str]:
     stop = stop if stop is not None else BatchStop()
     # Leave a gap between successive CLI frames for firmware with second-based timestamps.
@@ -224,9 +264,22 @@ async def _send_cli(
     meshcore = bot.meshcore
     if not _radio_ready(bot):
         return 'not_sent', 'Radio unavailable.'
+    can_tag = (tag_support is not None and False not in tag_support and len(command) > 1
+               and len(command.encode('utf-8')) + 3 <= DM_BODY_LIMIT and not REPLY_TAG.match(command)
+               and command.casefold() not in {'reboot', 'clkreboot', 'poweroff', 'shutdown'})
+    tag = f'{next(TAGS) & 0xff:02X}|' if can_tag else ''
 
     def is_new_cli_reply(payload):
         if payload.get('txt_type') != TxtType.CLI_DATA.value:
+            return False
+        text = payload['text'].strip()
+        if tag and tag_support is not None:
+            if text[:3].upper() == tag:
+                if not text[3:].strip():
+                    return False
+            elif True in tag_support or not UNKNOWN_CLI.fullmatch(text):
+                return False
+        elif REPLY_TAG.match(text):
             return False
         fingerprint = (payload.get('sender_timestamp'), payload.get('text'))
         if fingerprint in seen:
@@ -240,14 +293,15 @@ async def _send_cli(
         companion_accepted = False
         route = ''
         recovered_path = False
+        refreshed = False
         for attempt in range(1, attempts + 1):
-            if await stop.wait(RETRY_DELAY if attempt > 1 else 0, watch.reply):
+            if await stop.wait(RETRY_DELAY * (attempt - 1), watch.reply):
                 break
             if not _radio_ready(bot) or bot.meshcore is not meshcore:
                 status = 'not_sent' if attempt == 1 else 'no_reply'
                 return status, 'Radio unavailable.'
             recover = route == 'direct' and not recovered_path
-            if recover and refresh_route is not None:
+            if recover and refresh_route is not None and not refreshed:
                 status, reason = await refresh_route(watch.reply)
                 if watch.reply.done():
                     break
@@ -255,29 +309,42 @@ async def _send_cli(
                     return status, reason
                 # The login already reset the path. The next send can use the
                 # newly learned route, or flood if rediscovery did not work.
-                recovered_path = True
+                refreshed = True
                 recover = False
             result = await _send_frame(
                 bot, meshcore, contact['public_key'],
-                lambda: meshcore.commands.send_cmd(contact, command, dst_type=2),
+                lambda: meshcore.commands.send_cmd(contact, tag + command, dst_type=2),
                 watch.reply, stop, recover_path=recover,
             )
             recovered_path |= recover
             if watch.reply.done():
                 break
             if _companion_rejected(result):
+                if result.payload.get('reason') == 'batch_scope_rejected':
+                    return 'not_sent', 'The radio rejected the configured flood scope.'
                 if attempt == 1:
                     return 'not_sent', 'The companion rejected the transmission.'
                 return 'no_reply', 'No response to an earlier transmission. The companion rejected the retry.'
             companion_accepted |= getattr(result, 'type', None) == EventType.MSG_SENT
             route = _reply_route(result)
-            timeout = _reply_timeout(result, minimum=CLI_MIN_WAIT, maximum=CLI_MAX_WAIT)
+            timeout = _reply_timeout(result, minimum=CLI_MIN_WAIT, maximum=CLI_MAX_WAIT,
+                                     response_seconds=_response_seconds(bot, contact, route, 200))
             progress(attempt, attempts, timeout, route)
             if await stop.wait(timeout, watch.reply):
                 break
         if watch.reply.done():
             reply = watch.reply.result()
-            return _cli_status(command, reply), reply
+            if not tag or tag_support is None:
+                return _cli_status(command, reply), reply
+            if reply[:3].upper() == tag:
+                tag_support.add(True)
+                reply = reply[3:].strip()
+                return _cli_status(command, reply), reply
+            # Legacy firmware rejected the prefixed text without running the command.
+            tag_support.add(False)
+    if tag and tag_support is not None and False in tag_support:
+        return await _send_cli(bot, contact, command, seen, attempts, progress,
+                               stop=stop, refresh_route=refresh_route, tag_support=tag_support)
     message = f'No CLI reply after {attempts} ' + ('attempt.' if attempts == 1 else 'attempts.')
     if not companion_accepted:
         message = 'Transmission unconfirmed. ' + message
@@ -297,12 +364,11 @@ async def _admin_access(
     # (status, neighbours, telemetry) share this lock with login.
     request_lock = getattr(meshcore.commands, '_mesh_request_lock', None)
     async with stop.hold(request_lock):
-        return await _admin_exchange(
-            bot, meshcore, contact['public_key'].lower(), progress, stop, pending_cli_reply,
-        )
+        return await _admin_exchange(bot, meshcore, contact, progress, stop, pending_cli_reply)
 
 
-async def _admin_exchange(bot, meshcore, key, progress, stop: BatchStop, pending_cli_reply) -> tuple[str, str]:
+async def _admin_exchange(bot, meshcore, contact, progress, stop: BatchStop, pending_cli_reply) -> tuple[str, str]:
+    key = contact['public_key'].lower()
     reply = asyncio.get_running_loop().create_future()
     refreshing = pending_cli_reply is not None
     attempts = 1 if refreshing else LOGIN_ATTEMPTS
@@ -332,7 +398,7 @@ async def _admin_exchange(bot, meshcore, key, progress, stop: BatchStop, pending
         route = ''
         recovered_path = False
         for attempt in range(1, attempts + 1):
-            if await stop.wait(RETRY_DELAY if attempt > 1 else 0, reply):
+            if await stop.wait(RETRY_DELAY * (attempt - 1), reply):
                 break
             if not _radio_ready(bot) or bot.meshcore is not meshcore:
                 return 'not_sent', 'Radio unavailable.'
@@ -346,8 +412,11 @@ async def _admin_exchange(bot, meshcore, key, progress, stop: BatchStop, pending
             if reply.done():
                 break
             if _companion_rejected(result):
+                if result.payload.get('reason') == 'batch_scope_rejected':
+                    return 'not_sent', 'The radio rejected the configured flood scope.'
                 return 'not_sent', 'The companion rejected the login request.'
-            timeout = _reply_timeout(result, minimum=LOGIN_MIN_WAIT, maximum=LOGIN_MAX_WAIT)
+            timeout = _reply_timeout(result, minimum=LOGIN_MIN_WAIT, maximum=LOGIN_MAX_WAIT,
+                                     response_seconds=_response_seconds(bot, contact, route, 72))
             progress(attempt, attempts, timeout, route)
             if await stop.wait(timeout, reply):
                 break
@@ -460,6 +529,7 @@ async def run_batch(
                 return False
 
             seen: set[tuple[int, str]] = set()
+            tag_support: set[bool] = set()
             refreshed = False
 
             async def refresh_route(pending_reply):
@@ -477,7 +547,7 @@ async def run_batch(
                 status, reply = await _send_cli(
                     bot, contact, command, seen, attempts,
                     progress(target, line, 'waiting_cli', command=command), stop=stop,
-                    refresh_route=refresh_route if not refreshed else None,
+                    refresh_route=refresh_route if not refreshed else None, tag_support=tag_support,
                 )
                 details = {'command': command, 'reply': reply}
                 if 'readback' in step and (status in SUCCESS or status == 'no_reply'):
@@ -486,7 +556,7 @@ async def run_batch(
                     check_status, check_reply = await _send_cli(
                         bot, contact, step['readback'], seen, attempts,
                         progress(target, line, 'checking', **details), stop=stop,
-                        refresh_route=refresh_route if not refreshed else None,
+                        refresh_route=refresh_route if not refreshed else None, tag_support=tag_support,
                     )
                     details.update(check_reply=check_reply)
                     if check_status in SUCCESS:

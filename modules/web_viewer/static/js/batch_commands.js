@@ -13,13 +13,18 @@
     const next = byId('batch-continue');
     const stop = byId('batch-stop');
     const error = byId('batch-error');
+    const resultFilter = byId('batch-results-filter');
+    const nextRun = byId('batch-next-run');
+    const currentRun = byId('batch-current');
     let current = null;
     let timer;
     let pollVersion = 0;
     let posting = false;
     let running = false;
     let action = null;
-    let historyHasActive = false;
+    let activeId = null;
+    let resultGroups = [];
+    let renderedResult = '';
     let countdown = null;
     let stopping = false;
 
@@ -58,10 +63,13 @@
         const size = selected().length;
         const count = commands.value.split('\n').filter((line) => line.trim()).length;
         const label = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
-        start.disabled = posting || running || historyHasActive || !size || size > maxTargets || !count;
-        next.disabled = posting || running || historyHasActive;
+        start.disabled = posting || running || Boolean(activeId) || !size || size > maxTargets || !count;
+        next.disabled = posting || running || Boolean(activeId);
         start.textContent = pilot?.value ? 'Run pilot' : 'Run batch';
         byId('batch-scope').textContent = label(count, 'command') + ' · ' + label(size, 'repeater');
+        byId('batch-command-count').textContent = count ? label(count, 'command') : '';
+        currentRun.classList.toggle('d-none', !activeId || current === activeId);
+        byId('batch-new').classList.toggle('d-none', !current);
     }
 
     function updateFilters() {
@@ -90,7 +98,7 @@
         const selection = selected();
         pilot.replaceChildren(new Option('No pilot', ''));
         for (const input of selection) {
-            pilot.add(new Option(input.parentElement.textContent.trim(), input.value));
+            pilot.add(new Option(input.parentElement.querySelector('[data-target-name]').textContent.trim(), input.value));
         }
         pilot.value = selection.some((input) => input.value === previous) ? previous : '';
         byId('batch-count').textContent = selection.length + ' selected';
@@ -104,6 +112,26 @@
     byId('batch-recency')?.addEventListener('change', updateFilters);
     byId('batch-selected-only')?.addEventListener('change', updateFilters);
     commands.addEventListener('input', updateStart);
+    resultFilter.addEventListener('change', showResults);
+    byId('batch-new').addEventListener('click', () => {
+        open(null);
+        commands.focus();
+    });
+    currentRun.addEventListener('click', () => open(activeId));
+    nextRun.addEventListener('click', () => open(nextRun.dataset.job));
+
+    const relativeTime = new Intl.RelativeTimeFormat('en', { numeric: 'always', style: 'short' });
+    const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
+    for (const row of targetRows()) {
+        const heard = Number(row.dataset.lastHeard);
+        if (!heard) continue;
+        const age = Math.max(0, Date.now() / 1000 - heard);
+        const unit = age >= 86400 ? 'day' : age >= 3600 ? 'hour' : 'minute';
+        const seconds = { day: 86400, hour: 3600, minute: 60 }[unit];
+        const time = row.querySelector('[data-heard]');
+        time.textContent = age < 60 ? 'Just now' : relativeTime.format(-Math.floor(age / seconds), unit);
+        time.title = dateTime.format(heard * 1000);
+    }
 
     byId('batch-select-visible')?.addEventListener('click', () => {
         const extra = targetRows().filter((row) => !row.classList.contains('d-none'))
@@ -152,11 +180,12 @@
         history.replaceChildren(new Option('Recent runs', ''));
         for (const job of data.jobs) {
             const phase = job.phase === 'pilot' ? 'Pilot' : 'Batch';
-            history.add(new Option(`#${job.id} · ${phase} · ${job.created_at} UTC`, job.id));
+            const date = Date.parse(job.created_at.replace(' ', 'T') + 'Z');
+            history.add(new Option(`#${job.id} · ${phase} · ${Number.isFinite(date) ? dateTime.format(date) : job.created_at}`, job.id));
         }
         history.value = current || '';
         const active = data.jobs.find((job) => ['pending', 'processing'].includes(job.status));
-        historyHasActive = Boolean(active);
+        activeId = active?.id || null;
         updateStart();
         return active?.id;
     }
@@ -181,8 +210,7 @@
             reason.textContent = entry.reason || labels[entry.status] || entry.status;
             reason.className = 'text-break';
         }
-        byId('batch-skipped-empty').classList.toggle('d-none', entries.length > 0);
-        byId('batch-skipped-table').classList.toggle('d-none', entries.length === 0);
+        byId('batch-skipped').classList.toggle('d-none', !entries.length);
     }
 
     function groupRepeaters(job) {
@@ -220,6 +248,21 @@
         return element;
     }
 
+    function hasIssue(group) {
+        return group.state === 'skipped' || group.state === 'failed';
+    }
+
+    function showResults() {
+        const filter = resultFilter.value;
+        const groups = resultGroups.filter((group) => {
+            if (filter === 'issues') return hasIssue(group);
+            if (filter === 'done') return group.state === 'done';
+            if (filter === 'todo') return !hasIssue(group) && group.state !== 'done';
+            return true;
+        });
+        displayRepeaters(groups);
+    }
+
     function displayRepeaters(groups) {
         const list = byId('batch-rows');
         const expanded = new Set([...list.querySelectorAll('details[open]')].map((row) => row.dataset.key));
@@ -236,7 +279,7 @@
         };
         const nodes = groups.map((group) => {
             const detail = document.createElement('details');
-            detail.className = 'list-group-item py-2';
+            detail.className = 'list-group-item batch-result py-2';
             detail.dataset.key = group.key;
             detail.open = expanded.has(group.key);
             const summary = textNode('summary', '', 'text-break');
@@ -246,8 +289,8 @@
             summary.append(textNode('span', label, 'ms-2 small fw-semibold ' + color));
             const failure = group.skipped || (group.state === 'failed' ? group.last : null);
             if (failure) {
-                const step = failure.line ? 'Command ' + failure.line : 'Admin access';
-                summary.append(textNode('span', step + ' · ' + (labels[failure.status] || failure.status), 'ms-2 small text-muted'));
+                const step = failure.line ? `Command ${failure.line} · ` : '';
+                summary.append(textNode('span', step + (labels[failure.status] || failure.status), 'ms-2 small text-muted'));
             } else if (group.state === 'done') {
                 const verified = [...group.rows.values()].filter((row) => row.status === 'verified').length;
                 if (verified) summary.append(textNode('span', verified + ' verified', 'ms-2 small text-muted'));
@@ -261,7 +304,7 @@
                 const note = group.skipped?.reason || 'No command results yet.';
                 steps.append(textNode('p', note, 'text-muted small mb-1'));
             }
-            for (const entry of group.rows.values()) {
+            for (const entry of [...group.rows.values()].sort((a, b) => a.line - b.line)) {
                 const section = document.createElement('div');
                 section.className = 'border-top py-2';
                 const line = entry.line ? entry.line + '. ' + (entry.command || '') : 'Admin access';
@@ -272,8 +315,7 @@
                     entry.expected && ('Expected: ' + entry.expected), entry.check_reply,
                 ].filter(Boolean).join('\n');
                 if (message) {
-                    const reply = textNode('pre', message, 'small mt-1 mb-0');
-                    reply.style.whiteSpace = 'pre-wrap';
+                    const reply = textNode('pre', message, 'batch-step-reply small mt-1 mb-0');
                     section.append(reply);
                 }
                 steps.append(section);
@@ -281,7 +323,7 @@
             detail.append(steps);
             return detail;
         });
-        list.replaceChildren(...nodes);
+        list.replaceChildren(...(nodes.length ? nodes : [textNode('p', 'No repeaters match this filter.', 'small text-muted px-3 py-2 mb-0')]));
         restoreFocus?.focus({ preventScroll: true });
     }
 
@@ -315,8 +357,12 @@
             retry: 'Retry failed repeaters (' + skipped.length + ')',
             resume: 'Resume batch',
         };
-        byId('batch-actions').classList.toggle('d-none', !action);
+        byId('batch-actions').classList.toggle('d-none', !action && !job.next_job);
+        next.classList.toggle('d-none', !action);
         next.textContent = actions[action] || '';
+        nextRun.classList.toggle('d-none', !job.next_job);
+        nextRun.dataset.job = job.next_job || '';
+        nextRun.textContent = job.next_job ? `Open run #${job.next_job}` : '';
         const note = byId('batch-action-note');
         const notes = {
             retry: 'Runs the original commands again on these repeaters.',
@@ -327,47 +373,53 @@
 
         const groups = groupRepeaters(job);
         const completed = groups.filter(({ state }) => state === 'done').length;
-        const processed = groups.filter(({ state }) => ['done', 'skipped', 'failed'].includes(state)).length;
+        const issues = groups.filter(hasIssue).length;
+        const processed = completed + issues;
         const active = groups.find(({ state }) => state === 'working');
         byId('batch-summary').classList.remove('d-none');
-        byId('batch-processed').textContent = processed + ' / ' + groups.length + ' processed';
-        byId('batch-completed').textContent = completed + ' completed';
-        const failed = groups.filter(({ state }) => state === 'failed').length;
-        const failedLabel = byId('batch-failed');
-        failedLabel.classList.toggle('d-none', !failed);
-        failedLabel.textContent = failed + ' failed';
-        const link = byId('batch-skipped-link');
-        link.classList.toggle('d-none', !skipped.length);
-        link.textContent = skipped.length + ' skipped';
+        byId('batch-progress-body').classList.remove('d-none');
+        byId('batch-processed').textContent = processed + ' / ' + groups.length;
+        byId('batch-completed').textContent = completed;
+        byId('batch-issues').textContent = issues;
+        byId('batch-issues').classList.toggle('text-warning-emphasis', issues > 0);
         const pct = groups.length ? Math.round(processed / groups.length * 100) : 0;
         const bar = byId('batch-progress-bar');
         bar.style.width = pct + '%';
         bar.setAttribute('aria-valuenow', pct);
         const activeLine = byId('batch-active');
-        activeLine.classList.toggle('d-none', !active || stopping);
+        activeLine.classList.toggle('d-none', !running && !active);
         activeLine.replaceChildren();
         countdown = null;
-        if (active && !stopping) {
+        if (stopping) {
+            activeLine.append(textNode('span', 'Waiting for the radio to stop sending.', 'small text-muted'));
+        } else if (active) {
             const last = active.last;
             const step = last.line ? 'Command ' + last.line + ' / ' + job.step_count : 'Admin access';
-            activeLine.append(textNode('strong', active.name + ' · ' + step));
-            activeLine.append(textNode('span', ' · ' + (labels[last.status] || last.status)));
-            if (last.route) activeLine.append(textNode('span', ' · ' + (last.route === 'flood' ? 'Flood' : 'Direct')));
+            activeLine.append(textNode('strong', active.name + ' · ' + step, 'd-block text-break'));
+            const statusLine = textNode('div', labels[last.status] || last.status, 'small text-muted');
+            if (last.route) statusLine.append(textNode('span', ' · ' + (last.route === 'flood' ? 'Flood' : 'Direct')));
+            activeLine.append(statusLine);
             if (Number.isFinite(last.wait_until) && Number.isFinite(job.server_time)) {
                 const element = textNode('span', '', 'ms-2 text-muted text-nowrap');
-                activeLine.append(element);
+                statusLine.append(element);
                 countdown = {
                     element,
                     deadline: performance.now() + (last.wait_until - job.server_time) * 1000,
                     attempt: last.attempt, attempts: last.attempts, seconds: last.wait_seconds,
                 };
             }
+        } else if (running) {
+            activeLine.append(textNode('span', job.status === 'pending' ? 'Waiting for the radio.' : 'Preparing the next repeater…', 'small text-muted'));
         }
 
         byId('batch-log').classList.toggle('d-none', !groups.length);
-        byId('batch-skipped').classList.remove('d-none');
-        displayRepeaters(groups);
-        displaySkipped(skipped);
+        const resultKey = JSON.stringify([job.status, job.result]);
+        if (renderedResult !== resultKey) {
+            renderedResult = resultKey;
+            resultGroups = groups;
+            showResults();
+            displaySkipped(skipped);
+        }
         updateCountdown();
         updateStart();
     }
@@ -388,26 +440,29 @@
     }
 
     function open(id) {
+        clearTimeout(timer);
+        pollVersion += 1;
         current = id ? Number(id) : null;
         running = Boolean(current);
         action = null;
         countdown = null;
         stopping = false;
         stop.classList.add('d-none');
-        for (const id of ['batch-summary', 'batch-log', 'batch-skipped', 'batch-actions']) {
+        for (const id of ['batch-summary', 'batch-progress-body', 'batch-log', 'batch-skipped', 'batch-actions']) {
             byId(id).classList.add('d-none');
         }
+        renderedResult = '';
+        resultGroups = [];
+        resultFilter.value = 'all';
         byId('batch-rows').replaceChildren();
+        byId('batch-setup').classList.toggle('d-none', Boolean(current));
+        byId('batch-run').classList.toggle('d-none', !current);
+        history.value = current || '';
         showError('');
         updateStart();
         if (current) {
-            byId('batch-setup').open = false;
-            history.value = current;
             byId('batch-status').textContent = 'Loading run…';
             poll(current);
-        } else {
-            byId('batch-status').textContent = 'Select a recent run or start a new one.';
-            byId('batch-setup').open = true;
         }
     }
 

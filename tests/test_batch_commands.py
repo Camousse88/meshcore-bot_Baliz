@@ -1,6 +1,7 @@
 """Exercise admin batch phases against real SQLite and simulated radio events."""
 
 import asyncio
+from configparser import ConfigParser
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,6 +10,7 @@ import pytest
 from meshcore.events import Event, EventDispatcher, EventType
 
 from modules import batch_commands
+from modules.radio_link import RadioLinkMixin, _serialize_command_frames
 from tests import test_web_viewer
 from tests.test_scheduler_operation_claims import _make_scheduler
 
@@ -67,6 +69,8 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         nonlocal stamps
         key = contact['public_key']
         assert dst_type == 2
+        assert batch_commands.REPLY_TAG.match(command)
+        tag, command = command[:3], command[3:]
         if stop_wait is not None and (key, command) == stop_on:
             stop_wait.set()
             return Event(EventType.MSG_SENT, {'type': 0, 'suggested_timeout': 1000})
@@ -76,7 +80,7 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         stamps += 1
         for kind, prefix, reply in [
             (0, key, 'Unrelated DM'), (1, KEYS[-1] if key != KEYS[-1] else KEYS[0], 'Wrong repeater'),
-            (1, key, text),
+            (1, key, tag + text),
         ]:
             await dispatcher.dispatch(Event(EventType.CONTACT_MSG_RECV, {
                 'pubkey_prefix': prefix[:12], 'txt_type': kind,
@@ -170,7 +174,7 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         assert not queued_retry['result']['skipped']
         await scheduler._process_radio_operations()
         assert [call.args[0] for call in radio.commands.send_login.await_args_list] == KEYS[1:]
-        assert [call.args[1] for call in radio.commands.send_cmd.await_args_list] == ['get flood.max']
+        assert [call.args[1][3:] for call in radio.commands.send_cmd.await_args_list] == ['get flood.max']
 
         queued = auth_client.post(API, json={'targets': [KEYS[0]], 'commands': 'get flood.max'}).json['id']
         assert auth_viewer.app.test_client().post(f'{API}/{queued}/stop', json={}).status_code == 401
@@ -200,7 +204,7 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         assert halted['result']['rows'] and not halted['result']['skipped']
         assert halted['continuation'] == 'resume'
         assert halted['resume'] == {'target': 'Repeater 2', 'line': 2}
-        assert [call.args[1] for call in radio.commands.send_cmd.await_args_list] == ['get flood.max', 'ver'] * 2
+        assert [call.args[1][3:] for call in radio.commands.send_cmd.await_args_list] == ['get flood.max', 'ver'] * 2
 
         resume = auth_client.post(f'{API}/{queued}/continue', json={'action': 'resume'})
         assert resume.status_code == 202
@@ -213,7 +217,7 @@ async def test_batch_pilot_readback_and_pause(auth_viewer):
         stop_wait = None
         radio.commands.send_cmd.reset_mock()
         await scheduler._process_radio_operations()
-        assert [(call.args[0]['public_key'], call.args[1]) for call in radio.commands.send_cmd.await_args_list] == [
+        assert [(call.args[0]['public_key'], call.args[1][3:]) for call in radio.commands.send_cmd.await_args_list] == [
             (KEYS[1], 'ver'), (KEYS[2], 'get flood.max'), (KEYS[2], 'ver'),
         ]
         resumed = auth_client.get(f'{API}/{resume.json["id"]}').json
@@ -252,7 +256,7 @@ def test_batch_plan_accepts_missing_or_empty_pilot():
 @pytest.mark.parametrize(('responses', 'status'), [
     ([None, EventType.LOGIN_SUCCESS], 'access_confirmed'),
     ([EventType.LOGIN_FAILED], 'access_denied'),
-    ([None, None], 'access_unconfirmed'),
+    ([None, None, None], 'access_unconfirmed'),
 ])
 async def test_admin_only_retries_after_silence(monkeypatch, responses, status):
     monkeypatch.setattr(batch_commands, 'LOGIN_MIN_WAIT', 0.01)
@@ -281,7 +285,7 @@ async def test_admin_only_retries_after_silence(monkeypatch, responses, status):
         actual, _ = await batch_commands._admin_access(bot, {'public_key': KEYS[0]}, progress)
         assert actual == status
         assert radio.commands.send_login.await_count == len(responses)
-        assert radio.commands.reset_path.await_count == len(responses) - 1
+        assert radio.commands.reset_path.await_count == min(1, len(responses) - 1)
         assert not lock.locked()
         assert dispatcher.subscriptions == []
     finally:
@@ -348,8 +352,12 @@ def test_only_the_expected_absence_satisfies_region_removal(command, reply, expe
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('late_reply', [False, True])
-async def test_cli_silence_refreshes_return_path_before_retry(monkeypatch, late_reply):
+@pytest.mark.parametrize(('reply_on', 'expected'), [
+    ('login', ['cli', 'reset', 'login']),
+    (2, ['cli', 'reset', 'login', 'cli']),
+    (3, ['cli', 'reset', 'login', 'cli', 'reset', 'cli']),
+])
+async def test_cli_silence_refreshes_return_path_before_retry(monkeypatch, reply_on, expected):
     monkeypatch.setattr(batch_commands, 'CLI_MIN_WAIT', 0.01)
     monkeypatch.setattr(batch_commands, 'CLI_MAX_WAIT', 0.01)
     monkeypatch.setattr(batch_commands, 'RETRY_DELAY', 0)
@@ -367,7 +375,7 @@ async def test_cli_silence_refreshes_return_path_before_retry(monkeypatch, late_
 
     async def send(contact, command, *, dst_type):
         operations.append('cli')
-        if operations.count('cli') == 2:
+        if operations.count('cli') == reply_on:
             await cli_reply()
         return Event(EventType.MSG_SENT, {'type': 0, 'suggested_timeout': 1})
 
@@ -378,7 +386,7 @@ async def test_cli_silence_refreshes_return_path_before_retry(monkeypatch, late_
     async def login(target_key, password):
         assert target_key == key and password == ''
         operations.append('login')
-        if late_reply:
+        if reply_on == 'login':
             await cli_reply()
         else:
             await dispatcher.dispatch(Event(EventType.LOGIN_SUCCESS, {'pubkey_prefix': key[:12], 'is_admin': True}))
@@ -395,9 +403,90 @@ async def test_cli_silence_refreshes_return_path_before_retry(monkeypatch, late_
 
     await dispatcher.start()
     try:
-        result = await batch_commands._send_cli(bot, contact, 'ver', set(), 2, Mock(), refresh_route=refresh)
+        result = await batch_commands._send_cli(bot, contact, 'ver', set(), 3, Mock(), refresh_route=refresh)
         assert result == ('accepted', 'OK')
-        assert operations == ['cli', 'reset', 'login'] + ([] if late_reply else ['cli'])
+        assert operations == expected
         assert dispatcher.subscriptions == []
     finally:
         await dispatcher.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('legacy', [False, True])
+async def test_batch_matches_cli_tags_and_falls_back_on_explicit_legacy_rejection(legacy):
+    key = KEYS[0]
+    contact = {'public_key': key, 'type': 2}
+    dispatcher = EventDispatcher()
+    commands = []
+
+    async def send(contact, command, *, dst_type):
+        commands.append(command)
+        stale = 'FF|' if not command.startswith('FF|') else '00|'
+        if legacy:
+            replies = ['Unknown command'] if len(commands) == 1 else ['OK']
+        else:
+            replies = [stale + 'Old reply', 'Another reply', command[:3] + 'OK']
+        for index, reply in enumerate(replies):
+            await dispatcher.dispatch(Event(EventType.CONTACT_MSG_RECV, {
+                'pubkey_prefix': key[:12], 'sender_timestamp': index + 1, 'txt_type': 1, 'text': reply,
+            }))
+        await dispatcher.queue.join()
+        return Event(EventType.MSG_SENT, {'type': 0})
+
+    radio = SimpleNamespace(subscribe=dispatcher.subscribe, contacts={key: contact}, pending_contacts={},
+                            commands=SimpleNamespace(send_cmd=send))
+    bot = SimpleNamespace(meshcore=radio, connected=True, is_radio_offline=False, is_radio_zombie=False,
+                          bot_tx_rate_limiter=SimpleNamespace(wait_for_tx=AsyncMock()))
+    tag_support = set()
+    await dispatcher.start()
+    try:
+        result = await batch_commands._send_cli(bot, contact, 'ver', set(), 1, Mock(), tag_support=tag_support)
+        assert result == ('accepted', 'OK')
+        assert tag_support == {not legacy}
+        assert commands[0][3:] == 'ver'
+        assert commands[1:] == (['ver'] if legacy else [])
+    finally:
+        await dispatcher.stop()
+
+
+@pytest.mark.asyncio
+async def test_batch_uses_region_and_restores_prior_scope_on_error():
+    from meshcore.commands.messaging import MessagingCommands
+    from meshcore.packets import CommandType
+
+    class Radio(RadioLinkMixin):
+        connected = True
+        is_radio_offline = False
+        is_radio_zombie = False
+        _radio_cmd_lock = None
+        _radio_cmd_min_interval = 0
+
+    async def send(frame, *_):
+        frames.append(bytes(frame))
+        return Event(EventType.OK, {})
+
+    radio = Radio()
+    frames = []
+    commands = SimpleNamespace(send=send)
+    commands.set_flood_scope = lambda value: MessagingCommands.set_flood_scope(commands, value)
+    radio.config = ConfigParser()
+    radio.config.read_dict({'Channels': {'startup_flood_scope': 'fr-bre'}})
+    radio.logger = Mock()
+    radio.bot_tx_rate_limiter = SimpleNamespace(wait_for_tx=AsyncMock())
+    radio.meshcore = SimpleNamespace(commands=commands)
+    assert _serialize_command_frames(radio, commands)
+    await commands.set_flood_scope('*')
+    previous = commands._active_flood_scope_frame
+
+    async def interrupted():
+        assert commands._active_flood_scope_frame != previous
+        raise OSError('serial error')
+
+    assert await batch_commands._send_frame(
+        radio, radio.meshcore, KEYS[0], interrupted, asyncio.get_running_loop().create_future(),
+        batch_commands.BatchStop(), recover_path=False,
+    ) is None
+    assert len(frames) == 3
+    assert frames[0] == frames[2] == bytes([CommandType.SET_FLOOD_SCOPE.value, 1])
+    assert frames[1][0] == CommandType.SET_FLOOD_SCOPE.value and len(frames[1]) == 18
+    assert commands._active_flood_scope_frame == previous
