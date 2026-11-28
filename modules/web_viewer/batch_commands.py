@@ -203,7 +203,7 @@ def register_batch_commands(viewer):
                 # interrupted exchange remains in the stopped run's journal.
                 plan['resume_rows'] = [
                     entry for (target_key, number), entry in latest.items()
-                    if target_key != key or 0 < number < line
+                    if target_key != key or 0 < number < line or (number == line and 'silent_sent_at' in entry)
                 ]
                 plan['skipped'] = result.get('skipped', [])
                 targets = plan['targets']

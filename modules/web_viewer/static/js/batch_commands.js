@@ -42,13 +42,17 @@
         already_absent: 'Region already absent',
         rejected: 'Rejected by repeater',
         not_sent: 'Not sent',
+        sent_no_reply: 'Radio accepted · no reply expected',
+        send_unconfirmed: 'Transmission unconfirmed',
         no_reply: 'No reply',
         mismatch: 'Readback did not match',
         check_not_sent: 'Readback not sent',
         check_rejected: 'Readback rejected',
         check_no_reply: 'No readback reply',
+        check_sent_no_reply: 'Readback command sends no reply',
+        check_send_unconfirmed: 'Readback transmission unconfirmed',
     };
-    const success = new Set(['accepted', 'verified', 'already_absent']);
+    const success = new Set(['accepted', 'verified', 'already_absent', 'sent_no_reply']);
     const working = new Set(['checking_access', 'access_confirmed', 'sending', 'waiting_cli', 'checking', 'refreshing_route']);
 
     function showError(message) {
@@ -194,7 +198,9 @@
         if (!countdown) return;
         const { element, deadline, attempt, attempts, seconds } = countdown;
         const left = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
-        element.textContent = `Attempt ${attempt}/${attempts} · ${left} s left of ${Math.ceil(seconds)} s`;
+        element.textContent = attempt
+            ? `Attempt ${attempt}/${attempts} · ${left} s left of ${Math.ceil(seconds)} s`
+            : `Restart wait · ${left} s left`;
     }
 
     setInterval(updateCountdown, 250);
@@ -231,7 +237,8 @@
         for (const group of groups.values()) {
             const last = group.last;
             if (group.skipped) group.state = 'skipped';
-            else if (last?.line === job.step_count && success.has(last.status)) group.state = 'done';
+            else if (last?.line === job.step_count && success.has(last.status)
+                && !(last.status === 'sent_no_reply' && last.readback)) group.state = 'done';
             else if (!last) group.state = running || job.result.state === 'paused' ? 'queued' : 'unprocessed';
             else if (working.has(last.status) || success.has(last.status)) {
                 group.state = group.key === activeKey ? 'working' : 'incomplete';
@@ -250,6 +257,10 @@
 
     function hasIssue(group) {
         return group.state === 'skipped' || group.state === 'failed';
+    }
+
+    function sentWithoutReply(group) {
+        return [...group.rows.values()].some((row) => row.status === 'sent_no_reply');
     }
 
     function showResults() {
@@ -284,7 +295,8 @@
             detail.open = expanded.has(group.key);
             const summary = textNode('summary', '', 'text-break');
             summary.dataset.key = group.key;
-            const [label, color] = groupLabels[group.state];
+            const [label, color] = group.state === 'done' && sentWithoutReply(group)
+                ? ['Sent · no reply expected', 'text-muted'] : groupLabels[group.state];
             summary.append(textNode('span', group.name, 'fw-semibold'));
             summary.append(textNode('span', label, 'ms-2 small fw-semibold ' + color));
             const failure = group.skipped || (group.state === 'failed' ? group.last : null);
@@ -380,6 +392,10 @@
         byId('batch-progress-body').classList.remove('d-none');
         byId('batch-processed').textContent = processed + ' / ' + groups.length;
         byId('batch-completed').textContent = completed;
+        const sentOnly = groups.filter((group) => group.state === 'done' && sentWithoutReply(group)).length;
+        const sentNote = byId('batch-sent-only');
+        sentNote.textContent = `${sentOnly} with no reply expected`;
+        sentNote.classList.toggle('d-none', !sentOnly);
         byId('batch-issues').textContent = issues;
         byId('batch-issues').classList.toggle('text-warning-emphasis', issues > 0);
         const pct = groups.length ? Math.round(processed / groups.length * 100) : 0;

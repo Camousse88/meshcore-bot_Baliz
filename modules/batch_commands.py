@@ -28,6 +28,10 @@ REPLY_TAG = re.compile(r'^[0-9a-f]{2}\|', re.I)
 UNKNOWN_CLI = re.compile(r'^(?:(?:err(?:or)?)\s*[-:]\s*)?unknown (?:cmd|command)[.!]?$', re.I)
 TAGS = count(secrets.randbelow(256))
 SUCCESS = {'accepted', 'verified', 'already_absent'}
+STEP_COMPLETE = SUCCESS | {'sent_no_reply'}
+RESTART_COMMANDS = {'reboot', 'clkreboot'}
+POWER_OFF_COMMANDS = {'poweroff', 'shutdown'}
+RESTART_SETTLE = 25
 LOGIN_MIN_WAIT = 45
 LOGIN_MAX_WAIT = 90
 LOGIN_ATTEMPTS = 3
@@ -207,7 +211,7 @@ async def _send_frame(bot, meshcore, key, send, reply, stop: BatchStop, *, recov
     radio_session = getattr(bot, 'radio_session', None)
     async with radio_session() if callable(radio_session) else nullcontext():
         stop.check()
-        if reply.done() or not _radio_ready(bot) or bot.meshcore is not meshcore:
+        if (reply is not None and reply.done()) or not _radio_ready(bot) or bot.meshcore is not meshcore:
             return None
         commands = meshcore.commands
         config = getattr(bot, 'config', None)
@@ -228,7 +232,7 @@ async def _send_frame(bot, meshcore, key, send, reply, stop: BatchStop, *, recov
                 except (OSError, TimeoutError):
                     pass  # Still allow the scheduled retry on the original route.
             stop.check()
-            if reply.done():
+            if reply is not None and reply.done():
                 return None
             return await asyncio.wait_for(send(), timeout=COMPANION_TIMEOUT)
         except (OSError, TimeoutError):
@@ -252,6 +256,22 @@ def _cli_status(command: str, reply: str) -> str:
     return 'rejected' if ERROR_REPLY.match(reply) else 'accepted'
 
 
+async def _send_without_reply(bot, meshcore, contact, command, stop):
+    result = await _send_frame(
+        bot, meshcore, contact['public_key'], lambda: meshcore.commands.send_cmd(contact, command, dst_type=2),
+        None, stop, recover_path=False,
+    )
+    if getattr(result, 'type', None) == EventType.MSG_SENT:
+        route = _reply_route(result)
+        via = f' ({route})' if route else ''
+        return 'sent_no_reply', f'Accepted by the companion{via}. The repeater sends no CLI reply for this command.'
+    if _companion_rejected(result):
+        if result.payload.get('reason') == 'batch_scope_rejected':
+            return 'not_sent', 'The radio rejected the configured flood scope.'
+        return 'not_sent', 'The companion rejected the transmission.'
+    return 'send_unconfirmed', 'The companion did not confirm transmission. The command may have run.'
+
+
 async def _send_cli(
     bot, contact, command, seen, attempts: int, progress: Callable[[int, int, float, str], None],
     *, stop: BatchStop | None = None,
@@ -264,9 +284,12 @@ async def _send_cli(
     meshcore = bot.meshcore
     if not _radio_ready(bot):
         return 'not_sent', 'Radio unavailable.'
+    if REPLY_TAG.sub('', command, count=1) in RESTART_COMMANDS | POWER_OFF_COMMANDS:
+        # MeshCore reboots or powers off before it can reply. Repeating such a
+        # command on silence would reboot a node that already came back up.
+        return await _send_without_reply(bot, meshcore, contact, command, stop)
     can_tag = (tag_support is not None and False not in tag_support and len(command) > 1
-               and len(command.encode('utf-8')) + 3 <= DM_BODY_LIMIT and not REPLY_TAG.match(command)
-               and command.casefold() not in {'reboot', 'clkreboot', 'poweroff', 'shutdown'})
+               and len(command.encode('utf-8')) + 3 <= DM_BODY_LIMIT and not REPLY_TAG.match(command))
     tag = f'{next(TAGS) & 0xff:02X}|' if can_tag else ''
 
     def is_new_cli_reply(payload):
@@ -463,13 +486,14 @@ def active_targets(plan):
 
 def resume_position(plan, result) -> tuple[int, int] | None:
     """Find the first repeater and command with no terminal confirmation."""
-    latest = {(row['target_key'], row['line']): row['status'] for row in result.get('rows', [])}
+    latest = {(row['target_key'], row['line']): row for row in result.get('rows', [])}
     skipped = {row['target_key'] for row in result.get('skipped', [])}
     for index, target in enumerate(active_targets(plan)):
         if target['key'] in skipped:
             continue
-        for line in range(1, len(plan['steps']) + 1):
-            if latest.get((target['key'], line)) not in SUCCESS:
+        for line, step in enumerate(plan['steps'], start=1):
+            status = latest.get((target['key'], line), {}).get('status')
+            if status not in STEP_COMPLETE or (status == 'sent_no_reply' and 'readback' in step):
                 return index, line
     return None
 
@@ -531,26 +555,57 @@ async def run_batch(
             seen: set[tuple[int, str]] = set()
             tag_support: set[bool] = set()
             refreshed = False
+            dispatched = {row['line']: row for row in plan.get('resume_rows', [])
+                          if row['target_key'] == key and 'silent_sent_at' in row}
 
             async def refresh_route(pending_reply):
                 nonlocal refreshed
                 refreshed = True
                 return await _admin_access(
-                    bot, contact, progress(target, line, 'refreshing_route', command=command),
+                    bot, contact, progress(target, line, 'refreshing_route', **details),
                     stop=stop, pending_cli_reply=pending_reply,
                 )
 
             for line, step in enumerate(plan['steps'][first_line - 1:], start=first_line):
                 command = step['command']
                 stop.check()
-                log(target, line, 'sending', command=command)
-                status, reply = await _send_cli(
-                    bot, contact, command, seen, attempts,
-                    progress(target, line, 'waiting_cli', command=command), stop=stop,
-                    refresh_route=refresh_route if not refreshed else None, tag_support=tag_support,
-                )
-                details = {'command': command, 'reply': reply}
-                if 'readback' in step and (status in SUCCESS or status == 'no_reply'):
+                details: dict[str, Any] = {'command': command}
+                checkpoint = dispatched.get(line)
+                if checkpoint:
+                    status, reply = 'sent_no_reply', checkpoint.get('reply', '')
+                    details['silent_sent_at'] = checkpoint['silent_sent_at']
+                else:
+                    log(target, line, 'sending', command=command)
+                    status, reply = await _send_cli(
+                        bot, contact, command, seen, attempts,
+                        progress(target, line, 'waiting_cli', command=command), stop=stop,
+                        refresh_route=refresh_route if not refreshed else None, tag_support=tag_support,
+                    )
+                details['reply'] = reply
+                if status == 'sent_no_reply':
+                    details.setdefault('silent_sent_at', time.time())
+                    if 'readback' in step:
+                        details.update(readback=step['readback'], expected=step['expected'])
+                    verb = REPLY_TAG.sub('', command, count=1)
+                    has_more = line < len(plan['steps'])
+                    settle = verb in RESTART_COMMANDS and (has_more or 'readback' in step)
+                    timing = {'wait_seconds': RESTART_SETTLE, 'wait_until': details['silent_sent_at'] + RESTART_SETTLE} if settle else {}
+                    log(target, line, status, **details, **timing)
+                    if verb in POWER_OFF_COMMANDS:
+                        if 'readback' in step:
+                            log(target, line, 'check_not_sent', **details,
+                                check_reply='A readback cannot follow a power-off command.')
+                            return False
+                        if has_more:
+                            log(target, line + 1, 'not_sent', command=plan['steps'][line]['command'],
+                                reply='The preceding command requested power-off.')
+                            return False
+                    if settle:
+                        await stop.wait(max(0, timing['wait_until'] - time.time()))
+                    if 'readback' not in step:
+                        continue
+
+                if 'readback' in step and (status in STEP_COMPLETE or status == 'no_reply'):
                     details.update(readback=step['readback'], expected=step['expected'])
                     log(target, line, 'checking', **details)
                     check_status, check_reply = await _send_cli(

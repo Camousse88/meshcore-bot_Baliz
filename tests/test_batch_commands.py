@@ -352,6 +352,91 @@ def test_only_the_expected_absence_satisfies_region_removal(command, reply, expe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(('command', 'event_type', 'status'), [
+    ('reboot', EventType.MSG_SENT, 'sent_no_reply'),
+    ('clkreboot', EventType.MSG_SENT, 'sent_no_reply'),
+    ('poweroff', EventType.ERROR, 'not_sent'),
+    ('shutdown', None, 'send_unconfirmed'),
+])
+async def test_cli_commands_without_reply_are_never_retransmitted(command, event_type, status):
+    contact = {'public_key': KEYS[0], 'type': 2}
+    answer = Event(event_type, {'type': 0}) if event_type is not None else None
+    radio = SimpleNamespace(subscribe=Mock(), commands=SimpleNamespace(send_cmd=AsyncMock(return_value=answer)))
+    bot = SimpleNamespace(meshcore=radio, connected=True, is_radio_offline=False, is_radio_zombie=False,
+                          bot_tx_rate_limiter=SimpleNamespace(wait_for_tx=AsyncMock()))
+    stop = batch_commands.BatchStop()
+    stop.wait = AsyncMock(return_value=False)
+    refresh = AsyncMock()
+    actual, _ = await batch_commands._send_cli(
+        bot, contact, command, set(), 5, Mock(), stop=stop, refresh_route=refresh, tag_support=set(),
+    )
+    assert actual == status
+    radio.commands.send_cmd.assert_awaited_once_with(contact, command, dst_type=2)
+    radio.subscribe.assert_not_called()
+    refresh.assert_not_called()
+    stop.wait.assert_awaited_once_with(1.1)
+
+
+@pytest.mark.asyncio
+async def test_resume_after_reboot_runs_pending_readback_without_repeating_reboot(monkeypatch, auth_viewer):
+    import json
+
+    target = {'key': KEYS[0], 'name': 'Repeater 1'}
+    contact = {'public_key': target['key'], 'type': 2}
+    plan = batch_commands.make_plan({
+        'targets': [target['key']], 'commands': 'reboot',
+        'checks': [{'line': 1, 'command': 'get flood.max', 'expected': '> 12'}],
+    }, [target])
+    sent_commands = []
+
+    @asynccontextmanager
+    async def use(key):
+        yield SimpleNamespace(contact=contact)
+
+    async def send_cli(bot, contact, command, *_args, **_kwargs):
+        sent_commands.append(command)
+        return ('sent_no_reply', 'No CLI reply expected.') if command == 'reboot' else ('accepted', '> 12')
+
+    monkeypatch.setattr(batch_commands, '_send_cli', send_cli)
+    monkeypatch.setattr(batch_commands, '_admin_access', AsyncMock(return_value=('access_confirmed', '')))
+    monkeypatch.setattr(batch_commands, 'RESTART_SETTLE', 0)
+    resolver = SimpleNamespace(use=use, identify=lambda _: (target['key'], None, ''))
+    bot = SimpleNamespace(meshcore=object(), connected=True, is_radio_offline=False, is_radio_zombie=False,
+                          command_manager=SimpleNamespace(dm_contacts=resolver))
+    stop_requested = False
+
+    def publish(result):
+        nonlocal stop_requested
+        if result['rows'][-1]['status'] == 'sent_no_reply':
+            stop_requested = True
+
+    stopped = await batch_commands.run_batch(
+        bot, plan, publish, asyncio.Lock(), clock_reply_deadline=lambda _: 0,
+        stop=batch_commands.BatchStop(lambda: stop_requested),
+    )
+    assert stopped['state'] == 'stopped' and sent_commands == ['reboot']
+    with auth_viewer.db_manager.connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO channel_operations (operation_type, status, payload_data, result_data) VALUES (?, 'completed', ?, ?)",
+            (batch_commands.OPERATION, json.dumps(plan), json.dumps(stopped)),
+        )
+        job_id = cursor.lastrowid
+        conn.commit()
+    client = auth_viewer.app.test_client()
+    client.post('/login', data={'password': 'secret123'})
+    resumed = client.post(f'{API}/{job_id}/continue', json={'action': 'resume'})
+    assert resumed.status_code == 202
+    with auth_viewer.db_manager.connection() as conn:
+        payload, = conn.execute('SELECT payload_data FROM channel_operations WHERE id = ?', (resumed.json['id'],)).fetchone()
+    done = await batch_commands.run_batch(
+        bot, json.loads(payload), lambda _: None, asyncio.Lock(), clock_reply_deadline=lambda _: 0,
+        stop=batch_commands.BatchStop(),
+    )
+    assert sent_commands == ['reboot', 'get flood.max']
+    assert done['state'] == 'finished' and done['rows'][-1]['status'] == 'verified'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(('reply_on', 'expected'), [
     ('login', ['cli', 'reset', 'login']),
     (2, ['cli', 'reset', 'login', 'cli']),
