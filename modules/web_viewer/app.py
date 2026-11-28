@@ -93,6 +93,7 @@ from modules.scheduled_message_admin import (
     read_entries,
     validate_entry,
 )
+from modules.scheduled_message_cron import parse_schedule_key
 from modules.security_utils import (
     sanitize_name,
     validate_external_url,
@@ -6556,6 +6557,39 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
                 return jsonify({'error': 'flood must be true or false'}), 400
             op_id = self._queue_operation('radio_advert', {'flood': flood})
             return jsonify({'success': True, 'operation_id': op_id})
+        clock_schedule_write_lock = threading.Lock()
+
+        @self.app.route('/api/admin/clock-sync-admin/schedule', methods=['PUT'])
+        @self._api_errors('Error saving clock synchronization schedule')
+        def api_clock_sync_admin_schedule():
+            if not (session.get('authenticated_admin') or self.is_ha_ingress_request()):
+                return jsonify({'error': 'Connexion admin requise.'}), 401
+
+            data = request.get_json(silent=True)
+            raw = data.get('schedule') if isinstance(data, dict) else None
+            if not isinstance(raw, str):
+                return jsonify({'error': 'Indiquez une fréquence valide.'}), 400
+            schedule = ' '.join(raw.split())
+            tz = _schedule_tz()
+            parsed = parse_schedule_key(schedule, tz)
+            if parsed.trigger is None:
+                return jsonify({'error': 'Expression cron invalide.'}), 400
+            if parsed.trigger.get_next_fire_time(None, datetime.now(tz)) is None:
+                return jsonify({'error': 'Aucune date ne correspond à cet horaire.'}), 400
+
+            section = 'Clock_Sync_Admin'
+            with clock_schedule_write_lock:
+                current = self.config.get(section, 'schedule', fallback='0 3 * * *')
+                if schedule != current:
+                    path = self.local_config_path if section in self._local_sections else self.config_path
+                    store = get_settings_store(self.config, path, self.db_manager)
+                    try:
+                        store.write_values(section, {'schedule': schedule})
+                    except IniValueError:
+                        return jsonify({'error': 'Expression cron invalide.'}), 400
+                operation_id = _queue_config_reload_id()
+            return jsonify({'operation_id': operation_id})
+
         @self.app.route('/api/admin/clock-sync-admin/run-now', methods=['POST'])
         def api_admin_clock_sync_admin_run_now():
             """Queue an immediate Clock_Sync_Admin DM run outside the normal schedule.
@@ -7231,7 +7265,11 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
         @self.app.route('/time')
         def time_page():
             """Time synchronization page"""
-            return render_template('time.html')
+            return render_template(
+                'time.html',
+                clock_schedule=self.config.get('Clock_Sync_Admin', 'schedule', fallback='0 3 * * *'),
+                clock_schedule_timezone=str(_schedule_tz()),
+            )
         @self.app.route('/time/admin')
         def time_admin_page():
             """Clock sync targets admin page"""

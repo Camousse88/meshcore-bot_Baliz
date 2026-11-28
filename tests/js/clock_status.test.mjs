@@ -92,7 +92,11 @@ test('real page initialization wires the switch to its saved-setting method', as
     const table = { addEventListener: (name, callback) => { if (name === 'change') onChange = callback; } };
     const doc = {
         addEventListener: (name, callback) => { if (name === 'DOMContentLoaded') ready = callback; },
-        getElementById: id => id === 'clock-sync-targets-container' ? table : { addEventListener() {} },
+        getElementById(id) {
+            if (id === 'clock-sync-targets-container') return table;
+            if (id === 'time-schedule-form') return null;
+            return { addEventListener() {} };
+        },
     };
     const runtime = vm.createContext({ document: doc, setInterval: () => 0, fetch: async (url, options) => {
         puts.push({ url, options });

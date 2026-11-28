@@ -1576,10 +1576,55 @@ class TestRoleBasedAccess:
         assert 'id="add-target-btn"' in html
         assert 'id="new-target-input"' in html
         assert 'data-admin-add-url=' not in html
+        assert 'id="time-schedule-form"' not in html
         auth_client.post("/login", data={"password": "secret123"})
         html = auth_client.get("/time").get_data(as_text=True)
         assert 'id="clock-sync-run-now-btn"' in html
         assert 'data-admin-add-url=' in html
+        assert 'id="time-schedule-form"' in html
+        assert 'data-schedule="0 3 * * *"' in html
+
+    def test_time_schedule_requires_admin_even_in_open_mode(self, client, auth_client):
+        for browser in (client, auth_client):
+            assert 'id="time-schedule-form"' not in browser.get('/time').get_data(as_text=True)
+            assert browser.put('/api/admin/clock-sync-admin/schedule', json={'schedule': '0 4 * * *'}).status_code == 401
+
+    @pytest.mark.parametrize('local_override', [False, True])
+    def test_time_schedule_updates_active_config_and_queues_reload(self, auth_client, auth_viewer, local_override):
+        base_path = Path(auth_viewer.config_path)
+        with base_path.open('a', encoding='utf-8') as config_file:
+            config_file.write(
+                '\n[Clock_Sync_Admin]\nenabled = true\nschedule = 0 3 * * *\n'
+                '\n[Battery_Monitor]\nschedule = 0 3 * * *\n'
+            )
+        target_path = base_path
+        if local_override:
+            target_path = Path(auth_viewer.local_config_path)
+            target_path.write_text('[Clock_Sync_Admin]\nschedule = 0 5 * * *\n', encoding='utf-8')
+        auth_viewer.config = auth_viewer._load_merged_config()
+        auth_client.post('/login', data={'password': 'secret123'})
+        url = '/api/admin/clock-sync-admin/schedule'
+        original = target_path.read_text(encoding='utf-8')
+        for invalid in (None, [], '0 27 * * *', '0 3 30 feb *'):
+            assert auth_client.put(url, json={'schedule': invalid}).status_code == 400
+        assert target_path.read_text(encoding='utf-8') == original
+
+        response = auth_client.put(url, json={'schedule': '  30 4,16 * * *  '})
+        assert response.status_code == 200
+        with auth_viewer.db_manager.connection() as conn:
+            row = conn.execute(
+                'SELECT operation_type, status FROM channel_operations WHERE id = ?',
+                (response.json['operation_id'],),
+            ).fetchone()
+            assert tuple(row) == ('config_reload', 'pending')
+        config = configparser.ConfigParser()
+        config.read(base_path, encoding='utf-8')
+        if local_override:
+            assert config.get('Clock_Sync_Admin', 'schedule') == '0 3 * * *'
+            config.read(target_path, encoding='utf-8')
+        assert config.get('Clock_Sync_Admin', 'schedule') == '30 4,16 * * *'
+        assert config.get('Battery_Monitor', 'schedule') == '0 3 * * *'
+        assert 'data-schedule="30 4,16 * * *"' in auth_client.get('/time').get_data(as_text=True)
 
     def test_time_public_lookup_registration_and_battery_history(self, auth_client, auth_viewer):
         target, registered, companion = 'a72e' * 16, 'b135' * 16, 'c216' * 16

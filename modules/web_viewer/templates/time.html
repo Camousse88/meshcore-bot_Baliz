@@ -60,6 +60,53 @@
     </div>
 </div>
 
+{% if is_admin %}
+<section class="card mb-4" aria-labelledby="time-schedule-title">
+    <div class="card-header">
+        <h2 class="h6 mb-0" id="time-schedule-title"><i class="fas fa-calendar-alt me-1" aria-hidden="true"></i>Planification de la synchronisation</h2>
+    </div>
+    <div class="card-body">
+        <form id="time-schedule-form" data-url="{{ url_for('api_clock_sync_admin_schedule') }}" data-schedule="{{ clock_schedule }}">
+            <fieldset class="row g-2 align-items-end">
+                <div class="col-sm-auto">
+                    <label class="form-label" for="time-schedule-frequency">Fréquence</label>
+                    <select class="form-select" id="time-schedule-frequency" name="frequency">
+                        <option value="daily">Chaque jour</option>
+                        <option value="twice-daily">Deux fois par jour</option>
+                        <option value="weekly">Chaque semaine</option>
+                        <option value="cron">Personnalisée (cron)</option>
+                    </select>
+                </div>
+                <div class="col-sm-auto" hidden>
+                    <label class="form-label" for="time-schedule-weekday">Jour</label>
+                    <select class="form-select" id="time-schedule-weekday" name="weekday">
+                        <option value="mon">Lundi</option>
+                        <option value="tue">Mardi</option>
+                        <option value="wed">Mercredi</option>
+                        <option value="thu">Jeudi</option>
+                        <option value="fri">Vendredi</option>
+                        <option value="sat">Samedi</option>
+                        <option value="sun">Dimanche</option>
+                    </select>
+                </div>
+                <div class="col-sm-auto">
+                    <label class="form-label" for="time-schedule-hour">Heure <span class="text-muted">({{ clock_schedule_timezone }})</span></label>
+                    <input class="form-control" type="time" id="time-schedule-hour" name="hour" required>
+                </div>
+                <div class="col-sm-auto" hidden>
+                    <label class="form-label" for="time-schedule-cron">Expression cron ({{ clock_schedule_timezone }})</label>
+                    <input class="form-control font-monospace" id="time-schedule-cron" name="cron" placeholder="0 3 * * *" spellcheck="false" required>
+                </div>
+                <div class="col-sm-auto">
+                    <button class="btn btn-outline-primary" type="submit">Enregistrer</button>
+                </div>
+            </fieldset>
+            <p id="time-schedule-status" class="form-text mb-0" role="status"></p>
+        </form>
+    </div>
+</section>
+{% endif %}
+
 <!-- Configuration Info Section -->
 <div class="row mb-4">
     <div class="col-12">
@@ -207,6 +254,7 @@
 
             const runNowBtn = document.getElementById('clock-sync-run-now-btn');
             if (runNowBtn) runNowBtn.addEventListener('click', () => this.runClockSyncNow());
+            this.setupScheduleForm();
 
             const addBtn = document.getElementById('add-target-btn');
             const input = document.getElementById('new-target-input');
@@ -247,6 +295,74 @@
 
             const confirmBtn = document.getElementById('confirm-delete-btn');
             if (confirmBtn) confirmBtn.addEventListener('click', () => this.confirmDelete());
+        }
+
+        setupScheduleForm() {
+            const form = document.getElementById('time-schedule-form');
+            if (!form) return;
+            const fieldset = form.querySelector('fieldset');
+            const { frequency, weekday, hour, cron } = form.elements;
+            const status = document.getElementById('time-schedule-status');
+            const [minute, hours, day, month, dow] = form.dataset.schedule.trim().toLowerCase().split(/\s+/);
+            const days = Array.from(weekday.options, option => option.value);
+            const [firstHour, secondHour] = (hours || '').split(',');
+            const validTime = /^\d{1,2}$/.test(minute) && Number(minute) < 60 &&
+                /^\d{1,2}$/.test(firstHour) && Number(firstHour) < 24;
+            cron.value = form.dataset.schedule;
+            frequency.value = 'cron';
+            hour.value = '03:00';
+            if (validTime && day === '*' && month === '*') {
+                hour.value = `${firstHour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
+                if (dow === '*') {
+                    if (!secondHour && hours === firstHour) frequency.value = 'daily';
+                    if (Number(firstHour) < 12 && hours === `${firstHour},${Number(firstHour) + 12}`) {
+                        frequency.value = 'twice-daily';
+                    }
+                } else if (hours === firstHour && days.includes(dow)) {
+                    frequency.value = 'weekly';
+                    weekday.value = dow;
+                }
+            }
+
+            function updateFields() {
+                for (const [input, visible] of [[weekday, frequency.value === 'weekly'],
+                    [hour, frequency.value !== 'cron'], [cron, frequency.value === 'cron']]) {
+                    input.parentElement.hidden = !visible;
+                    input.disabled = !visible;
+                }
+                status.textContent = '';
+            }
+            frequency.addEventListener('change', updateFields);
+            updateFields();
+
+            form.addEventListener('submit', async (event) => {
+                event.preventDefault();
+                const [h, m] = hour.value.split(':').map(Number);
+                let schedule = cron.value.trim();
+                if (frequency.value === 'daily') schedule = `${m} ${h} * * *`;
+                if (frequency.value === 'twice-daily') schedule = `${m} ${h % 12},${h % 12 + 12} * * *`;
+                if (frequency.value === 'weekly') schedule = `${m} ${h} * * ${weekday.value}`;
+
+                fieldset.disabled = true;
+                status.textContent = 'Enregistrement…';
+                try {
+                    const response = await fetch(form.dataset.url, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                        body: JSON.stringify({ schedule }),
+                    });
+                    const data = await response.json();
+                    if (!response.ok) throw new Error(data.error || 'Échec de l’enregistrement.');
+                    status.textContent = 'Horaire enregistré. Application en cours…';
+                    const result = data.operation_id && await MeshCoreChannelOps.pollChannelOperation(data.operation_id);
+                    status.textContent = result === 'completed' ? 'Horaire appliqué.' :
+                        'Horaire enregistré. Baliz n’a pas confirmé son application.';
+                } catch (error) {
+                    status.textContent = error.message;
+                } finally {
+                    fieldset.disabled = false;
+                }
+            });
         }
 
         showRunNowAlert(message, kind) {
